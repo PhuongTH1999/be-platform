@@ -4,6 +4,7 @@ import { SessionError } from './session.js';
 import {
   LEVELS, accessMap, canChangeRole, canManageMember, canSetLevel, isActive, isHubAdmin, levelFor, managedModules, memberState, rank
 } from './access.js';
+import { createDebugRouter } from './debug.js';
 
 // App Hub API, mounted at /api/hub. `getDeps()` returns { store, verifyGoogle, sessions, ownerEmail, now }.
 // It is called per request so environment variables are read after dotenv has loaded them.
@@ -107,7 +108,7 @@ export function hubErrorHandler(error, _req, res, _next) {
 
 export function createHubRouter(getDeps) {
   const router = express.Router();
-  const { authenticate, loadActor } = createAuthMiddleware(getDeps);
+  const { authenticate, loadActor, requireAccess } = createAuthMiddleware(getDeps);
 
   async function describe(identity) {
     const { store, now } = getDeps();
@@ -383,6 +384,9 @@ export function createHubRouter(getDeps) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) fail(400, 'limit phải từ 1 đến 200');
     res.set('Cache-Control', 'no-store').json({ entries: await getDeps().store.listAudit(limit) });
   }));
+
+  // ---- Miniapp: live debug sessions ---------------------------------------------------------
+  router.use('/debug', createDebugRouter(getDeps, { requireAccess }, { HttpError, wrap }));
 
   router.use(hubErrorHandler);
   return router;

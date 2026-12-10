@@ -11,6 +11,7 @@
 ## Cài đặt
 
 1. Chạy `migrations/001_create_hub_access.sql` trong Supabase SQL editor (chạy thử trên môi trường test trước).
+   Sau đó `002_miniapp_debug.sql` (bảng phiên debug mini app). `003_open_miniapp.sql` mở mảng Miniapp ở trạng thái beta; trước đó chỉ owner/admin xem trước được.
 2. Tạo OAuth client trên Google Cloud Console:
    - Loại **Web application**. Authorized JavaScript origins: domain của frontend và `http://localhost:5173`.
    - OAuth consent screen loại **External** (vì nhận cả email ngoài công ty). Chỉ dùng scope cơ bản `openid email profile`, rồi bấm **Publish app**. Khi còn ở chế độ Testing, chỉ các test user mới đăng nhập được.
@@ -43,6 +44,19 @@
 | GET | `/audit?limit=` | Owner, admin |
 
 `state` là `active`, `expired`, `disabled` hoặc `not_member`. Token chỉ chứa danh tính Google. Mỗi request đọc lại quyền từ database, nên gỡ người hoặc đổi quyền có hiệu lực ngay.
+
+### Miniapp › Debug log (`/debug`)
+
+| Method | Path | Ai gọi được |
+|---|---|---|
+| POST | `/debug/sessions` `{ label? }` | Có quyền xem mảng `miniapp`. Trả mã ghép nối `ABC-234`, hết hạn sau 4 giờ, tối đa 5 phiên mở mỗi người |
+| GET | `/debug/sessions` | Như trên: các phiên còn hạn của mình |
+| GET | `/debug/sessions/:code/events?after=<id>` | Chủ phiên, owner, admin. Tối đa 500 sự kiện mỗi lần |
+| DELETE | `/debug/sessions/:code` | Chủ phiên, owner, admin |
+| POST | `/debug/ingest/:code` `{ events: [{ type, name, at, status, durationMs, data }] }` | Bản dev của mini app, **không cần đăng nhập**: mã ghép nối là thông tin xác thực duy nhất. Tối đa 100 sự kiện mỗi lần, 64 KB mỗi sự kiện, 5.000 sự kiện mỗi phiên |
+
+`type`: `hello` (thông tin máy, app), `nav`, `bridge`, `api`, `render` (Cornerstone), `track`, `log`, `error`.
+Mọi request đều bị tính vào rate limit của Lambda (60 request/phút mỗi IP, `MAX_REQUESTS_PER_DAY` cho cả hệ thống), nên mini app gửi theo lô vài giây một lần và Hub hỏi chậm lại khi không có sự kiện mới.
 
 ## Khoá API của project khác
 

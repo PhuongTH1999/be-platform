@@ -3,6 +3,7 @@ import { getDB } from '../../src/db.js';
 // Supabase access for App Hub. Tests replace this object with an in-memory store of the same shape.
 
 const userFields = 'id, email, name, picture, hub_role, status, expires_at, created_by, created_at, last_login_at';
+const debugSessionFields = 'code, owner_email, label, client, event_count, created_at, expires_at';
 const requestFields = 'id, email, name, picture, modules, reason, status, reviewed_by, reviewed_at, created_at';
 
 async function run(query) {
@@ -38,6 +39,18 @@ export const hubStore = {
   closePendingRequests: (emails, patch) => run(getDB().from('hub_access_requests').update(patch).in('email', emails).eq('status', 'pending')),
 
   audit: entry => run(getDB().from('hub_audit_log').insert(entry)),
+
+  // Miniapp debug sessions (migration 002)
+  createDebugSession: row => run(getDB().from('hub_debug_sessions').insert(row).select(debugSessionFields).single()),
+  getDebugSession: code => run(getDB().from('hub_debug_sessions').select(debugSessionFields).eq('code', code).maybeSingle()),
+  listDebugSessions: (email, nowIso) => run(getDB().from('hub_debug_sessions').select(debugSessionFields)
+    .eq('owner_email', email).gt('expires_at', nowIso).order('created_at', { ascending: false })),
+  updateDebugSession: (code, patch) => run(getDB().from('hub_debug_sessions').update(patch).eq('code', code)),
+  deleteDebugSession: code => run(getDB().from('hub_debug_sessions').delete().eq('code', code)),
+  deleteExpiredDebugSessions: nowIso => run(getDB().from('hub_debug_sessions').delete().lte('expires_at', nowIso)),
+  addDebugEvents: rows => run(getDB().from('hub_debug_events').insert(rows)),
+  listDebugEvents: (code, afterId, limit) => run(getDB().from('hub_debug_events').select('id, at, type, name, status, duration_ms, data')
+    .eq('code', code).gt('id', afterId).order('id').limit(limit)),
   listAudit: limit => run(getDB().from('hub_audit_log').select('id, actor, action, target, detail, created_at')
     .order('created_at', { ascending: false }).limit(limit))
 };
