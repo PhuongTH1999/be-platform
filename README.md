@@ -92,7 +92,17 @@ the daily maximum, the API Lambda sets its reserved concurrency to zero. The
 `be-platform-daily-reset` Lambda is invoked by EventBridge at 00:00 UTC to
 remove that lock. Request bodies are limited to 1 MB.
 
-Deploy a code update from the repository root:
+Deploy a code update from the repository root (requires `aws login` and a
+clean git working tree; apply any new SQL migration first):
+
+```sh
+npm run deploy   # or: yarn deploy
+```
+
+`scripts/deploy-lambda.sh` runs the tests, builds the ZIP, saves the current
+Lambda code to `dist/be-platform-lambda-backup-<timestamp>.zip` for rollback,
+updates the function and checks `/api/health`. Set `ALLOW_DIRTY=1` to deploy
+uncommitted changes. The equivalent manual steps are:
 
 ```sh
 npm test
