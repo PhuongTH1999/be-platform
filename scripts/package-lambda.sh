@@ -11,6 +11,8 @@ cp "$repo_dir/package.json" "$repo_dir/package-lock.json" "$artifact_dir/"
 cp -R "$repo_dir/src" "$artifact_dir/src"
 mkdir -p "$artifact_dir/cornerstone-package"
 cp -R "$repo_dir/cornerstone-package/src" "$artifact_dir/cornerstone-package/src"
+mkdir -p "$artifact_dir/hub-access"
+cp -R "$repo_dir/hub-access/src" "$artifact_dir/hub-access/src"
 
 npm_cache_dir="${TMPDIR:-/tmp}/be-platform-npm-cache"
 mkdir -p "$npm_cache_dir"
