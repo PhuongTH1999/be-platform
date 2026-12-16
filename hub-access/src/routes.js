@@ -10,11 +10,11 @@ import { createDebugRouter } from './debug.js';
 // It is called per request so environment variables are read after dotenv has loaded them.
 
 export class ConfigError extends Error {}
-class HttpError extends Error {
+export class HttpError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 const fail = (status, message) => { throw new HttpError(status, message); };
-const wrap = handler => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
+export const wrap = handler => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next);
 
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const emailPattern = /^[^\s@,;]{1,64}@[^\s@,;]{1,190}\.[^\s@,;]{2,}$/;

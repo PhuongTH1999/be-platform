@@ -100,6 +100,9 @@ export default {
 };
 ```
 
+Body JSON mặc định tối đa 1 MB. Nếu một vài path cần nhiều hơn (Lambda nhận tối đa 6 MB), thêm
+`bodyLimits: [{ path: '/import', limit: '5mb' }]` vào object trên; `path` tính từ `basePath`.
+
 ### Đăng ký ở server chung
 
 Thêm import và giữ các project đã có trong `src/projects.js`:

@@ -63,6 +63,10 @@ All modules currently use one Supabase project and the existing public schema. C
 
 See [SDUI API guide](cornerstone-package/SDUI_API.md) for CRUD endpoints, the Supabase migration and a sample template.
 
+## App Hub
+
+Sign-in and permissions: [hub-access/README.md](hub-access/README.md). Benchmark runs and the `momo-perf upload` API: [automation/README.md](automation/README.md).
+
 ## AWS Lambda
 
 The production API can run on AWS Lambda in `us-east-1` using
@@ -90,7 +94,8 @@ AWS request protection uses DynamoDB table `be-platform-rate-limit`:
 10,000 requests per UTC day globally and 60 requests per IP per minute. At
 the daily maximum, the API Lambda sets its reserved concurrency to zero. The
 `be-platform-daily-reset` Lambda is invoked by EventBridge at 00:00 UTC to
-remove that lock. Request bodies are limited to 1 MB.
+remove that lock. Request bodies are limited to 1 MB, unless a project raises
+the limit for its own paths with `bodyLimits` in `src/project.js`.
 
 Deploy a code update from the repository root (requires `aws login` and a
 clean git working tree; apply any new SQL migration first):

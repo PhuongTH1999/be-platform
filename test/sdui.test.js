@@ -80,7 +80,7 @@ test('Cornerstone mounts SDUI without a new project or changing package routes',
     assert.equal((await fetch(base + '/api/health')).status, 200);
     const registry = await (await fetch(base)).json();
     // SDUI lives inside cornerstone-package; hub-access is a separate project.
-    assert.deepEqual(registry.projects.map(p => p.name), ['cornerstone-package', 'hub-access']);
+    assert.deepEqual(registry.projects.map(p => p.name), ['cornerstone-package', 'hub-access', 'automation']);
   } finally { await new Promise(resolve => server.close(resolve)); }
 });
 

@@ -1,0 +1,55 @@
+# automation
+
+Kết quả benchmark cho App Hub (mảng **Automation**). Mount tại `/api/automation`.
+Dữ liệu đến từ CLI `momo-perf` (native-widget) hoặc từ file JSONL tải lên trong Hub.
+
+## Cài đặt
+
+1. Chạy `migrations/001_automation.sql` trong Supabase SQL editor, sau `hub-access/migrations/001_create_hub_access.sql`
+   (chạy thử trên môi trường test trước). Chưa chạy thì `/api/automation` trả 503, các project khác vẫn chạy.
+2. Biến môi trường (root `.env` và cấu hình Lambda), không bắt buộc:
+
+   ```dotenv
+   HUB_PUBLIC_ORIGIN=https://<domain của App Hub>
+   ```
+
+   Khi có biến này, `url` trả cho CLI là link đầy đủ. Khi không có, `url` là path `/automation/runs/<id>` và CLI ghép với
+   domain của API, nên trên production (API và Hub khác domain) link sẽ sai.
+
+## API cho Hub (đăng nhập Hub)
+
+| Method | Path | Quyền ở mảng `automation` |
+|---|---|---|
+| GET | `/runs?pkg=&plat=&case=&limit=50&before=<iso>&stats=1` | `view`. Mới nhất trước, `limit` tối đa 200. Có `next` thì gọi tiếp với `before=<next>` |
+| GET | `/runs/:id?events=1` | `view`. Tối đa 20.000 sự kiện hoặc khoảng 4,5 MB, tuỳ mức nào đến trước |
+| POST | `/runs/import` `{ jsonl, meta? }` | `edit`. Cả body tối đa 5 MB, 50.000 dòng. Thiếu `meta` thì đọc từ dòng `"meta":true` trong file |
+| DELETE | `/runs/:id` | `edit` với lần chạy của mình, `manage` với mọi lần chạy |
+| GET | `/cli` | `view`. Gói `momo-perf` để cài: `{ name, version, size, sha256, data }`, `data` là base64. Chưa có file thì 503 |
+| GET / POST `{ name }` | `/tokens` | `edit`. Chỉ token của mình. Tối đa 5 token còn hạn (quá thì 409), hạn 90 ngày |
+| DELETE | `/tokens/:id` | `edit`. Thu hồi token của mình |
+
+Token đầy đủ chỉ có trong response của `POST /tokens`. Database chỉ giữ SHA-256 và 4 ký tự cuối.
+
+## Cập nhật gói `momo-perf`
+
+Chép file `momo-perf.tgz` mới (đóng gói từ native-widget) đè lên `automation/src/assets/momo-perf.tgz`, rồi khởi động lại server
+hoặc deploy lại, vì file được giữ trong bộ nhớ sau lần đọc đầu. `version` lấy từ `package.json` trong file nên không phải sửa code;
+nhớ tăng version khi đóng gói. File nên dưới 4 MB vì response của Lambda tối đa 6 MB và base64 làm file to thêm 1/3.
+
+## API cho CLI (`Authorization: Bearer mp_…`)
+
+| Method | Path | Response |
+|---|---|---|
+| POST | `/ingest/runs` `{ meta, lines?, done? }` | 201 `{ id, url }` |
+| POST | `/ingest/runs/:id/lines` `{ lines, done? }` | 200 `{ accepted, dropped }` |
+
+- 401: token thiếu, sai, hết hạn hoặc đã thu hồi. 403: chủ token không còn quyền `edit` hoặc bị khoá.
+- Mỗi lần gửi tối đa 2.000 dòng (413). Dòng sai định dạng, quá 8 KB hoặc vượt 50.000 dòng của lần chạy bị bỏ và đếm vào `dropped`.
+- Chỉ token đã tạo lần chạy mới gửi thêm được (404). Lần chạy đã `done` trả 409.
+- Gửi tuần tự từng lô. Gửi lại đúng lô vừa rồi (do mất response) nhận lại kết quả cũ, không lưu trùng.
+- Lần chạy `running` không có dòng mới trong 30 phút được đọc là `stale`. Có dòng mới thì trở lại `running`.
+
+## Thống kê
+
+Một dòng cho mỗi (`pkg`, `name`). Mẫu là `ms` của mọi `end`, và khoảng thời gian từ điểm bắt đầu đến `mark` có `attrs.begin`.
+P50/P90 nội suy tuyến tính, giống `momo-perf report`. Kết quả được lưu khi lần chạy `done`; lần chạy chưa xong thì tính khi đọc.

@@ -11,6 +11,10 @@ export function createApp(projectModules = projects) {
   if (!process.env.AWS_LAMBDA_FUNCTION_NAME) app.use(cors());
   // Consume the Lambda adapter's request stream before middleware awaits I/O.
   // Otherwise body-parser can receive an already-finished, unreadable stream.
+  // A project may raise the limit for its own paths with `bodyLimits: [{ path, limit }]`.
+  for (const { basePath, bodyLimits = [] } of projectModules) {
+    for (const { path, limit } of bodyLimits) app.use(basePath + path, express.json({ limit }));
+  }
   app.use(express.json({ limit: '1mb' }));
   app.use(express.urlencoded({ limit: '1mb', extended: true }));
   app.use(createRateLimitMiddleware());

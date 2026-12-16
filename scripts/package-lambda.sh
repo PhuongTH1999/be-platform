@@ -13,6 +13,8 @@ mkdir -p "$artifact_dir/cornerstone-package"
 cp -R "$repo_dir/cornerstone-package/src" "$artifact_dir/cornerstone-package/src"
 mkdir -p "$artifact_dir/hub-access"
 cp -R "$repo_dir/hub-access/src" "$artifact_dir/hub-access/src"
+mkdir -p "$artifact_dir/automation"
+cp -R "$repo_dir/automation/src" "$artifact_dir/automation/src"
 
 npm_cache_dir="${TMPDIR:-/tmp}/be-platform-npm-cache"
 mkdir -p "$npm_cache_dir"
