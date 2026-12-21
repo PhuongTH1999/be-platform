@@ -20,13 +20,6 @@ export const hubStore = {
   updateUser: (id, patch) => run(getDB().from('hub_users').update(patch).eq('id', id).select(userFields).maybeSingle()),
   deleteUser: id => run(getDB().from('hub_users').delete().eq('id', id).select('id').maybeSingle()),
 
-  listAccess(userId) {
-    const query = getDB().from('hub_module_access').select('user_id, module_id, level');
-    return run(userId ? query.eq('user_id', userId) : query);
-  },
-  setAccess: (row) => run(getDB().from('hub_module_access').upsert(row, { onConflict: 'user_id,module_id' })),
-  removeAccess: (userId, moduleId) => run(getDB().from('hub_module_access').delete().eq('user_id', userId).eq('module_id', moduleId)),
-
   listModules: () => run(getDB().from('hub_modules').select('id, name, status, sort_order').order('sort_order')),
   listTools: () => run(getDB().from('hub_tools').select('id, module_id, name, min_level, sort_order').order('sort_order')),
 

@@ -22,7 +22,7 @@ const event = (ev, id, extra = {}) => JSON.stringify({ v: 1, pkg: PKG, ev, name:
 const runLine = (iter, extra = {}) => JSON.stringify({ ev: 'run', v: 1, case: 'ph.home.first_content', pkg: PKG, iter, ok: true, wallMs: 900, at: `2026-12-16T00:00:0${iter}.000Z`, ...extra });
 
 function memoryStores() {
-  const users = new Map(); const access = []; const tokens = new Map(); const runs = new Map();
+  const users = new Map(); const modules = [{ id: 'automation', name: 'Automation', status: 'beta' }]; const tokens = new Map(); const runs = new Map();
   let events = []; let iterations = [];
   const clone = value => value && structuredClone(value);
   const upsert = (list, rows) => {
@@ -37,11 +37,11 @@ function memoryStores() {
   };
   const hidden = ({ token_hash: _h, ...row }) => clone(row);
   return {
-    users, access, tokens, runs, rows: () => ({ events, iterations }),
+    users, modules, tokens, runs, rows: () => ({ events, iterations }),
     hubStore: {
       async findUserByEmail(email) { return clone([...users.values()].find(user => user.email === email) || null); },
       async getUser(id) { return clone(users.get(id) || null); },
-      async listAccess(userId) { return access.filter(row => row.user_id === userId).map(clone); }
+      async listModules() { return clone(modules); }
     },
     store: {
       async createToken(row) { const token = { id: randomUUID(), last_used_at: null, revoked_at: null, ...row }; tokens.set(token.id, token); return hidden(token); },
@@ -96,10 +96,9 @@ async function start({ publicOrigin, readCliPackage } = {}) {
     const content = await response.text();
     return { status: response.status, body: content ? JSON.parse(content) : null, headers: response.headers };
   };
-  const member = (email, level) => {
-    const user = { id: randomUUID(), email, name: 'Tên', hub_role: 'member', status: 'active', expires_at: null };
+  const member = (email, patch = {}) => {
+    const user = { id: randomUUID(), email, name: 'Tên', hub_role: 'member', status: 'active', expires_at: null, ...patch };
     memory.users.set(user.id, user);
-    if (level) memory.access.push({ user_id: user.id, module_id: 'automation', level });
     return { user, session: sessions.issue({ email, name: user.name, picture: null }) };
   };
   const cliToken = async session => (await call('/tokens', { method: 'POST', token: session, body: { name: 'laptop' } })).body;
@@ -174,7 +173,7 @@ test('meta comes from the file meta line; tokens have the agreed shape', () => {
 // ---- Tokens ----------------------------------------------------------------------------------
 
 test('token lifecycle: shown once, stored hashed, own only, revoke, limit, expiry', () => withHub({}, async hub => {
-  const { session } = hub.member('editor@example.com', 'edit');
+  const { session } = hub.member('editor@example.com');
   const created = await hub.post('/tokens', session, { name: ' laptop ' });
   assert.equal(created.status, 201);
   const { token, id, last4, expires_at } = created.body;
@@ -187,7 +186,7 @@ test('token lifecycle: shown once, stored hashed, own only, revoke, limit, expir
   const list = await hub.call('/tokens', { token: session });
   assert.deepEqual(list.body.tokens, [{ id, name: 'laptop', last4, created_at: '2026-12-16T00:00:00.000Z', expires_at, last_used_at: null, revoked_at: null }]);
 
-  const other = hub.member('other@example.com', 'edit');
+  const other = hub.member('other@example.com');
   assert.deepEqual((await hub.call('/tokens', { token: other.session })).body.tokens, []);
   assert.equal((await hub.call(`/tokens/${id}`, { method: 'DELETE', token: other.session })).status, 404);
   assert.equal((await hub.post('/tokens', session, { name: '  ' })).status, 400);
@@ -208,17 +207,16 @@ test('token lifecycle: shown once, stored hashed, own only, revoke, limit, expir
 }));
 
 test('ingest auth: 401 without a valid token, 403 once its user lost access', () => withHub({}, async hub => {
-  const { user, session } = hub.member('editor@example.com', 'edit');
+  const { user, session } = hub.member('editor@example.com');
   const { token } = await hub.cliToken(session);
   assert.equal((await hub.post('/ingest/runs', undefined, { meta: META })).status, 401);
   assert.equal((await hub.post('/ingest/runs', session, { meta: META })).status, 401);
   assert.equal((await hub.post('/ingest/runs', newToken(), { meta: META })).status, 401);
   assert.equal((await hub.call('/runs', { token })).status, 401); // a CLI token does not open the hub pages
 
-  const row = hub.access.find(item => item.user_id === user.id);
-  row.level = 'view';
+  hub.modules[0].status = 'planned';
   assert.equal((await hub.post('/ingest/runs', token, { meta: META })).status, 403);
-  row.level = 'edit';
+  hub.modules[0].status = 'live';
   for (const patch of [{ status: 'disabled' }, { status: 'active', expires_at: '2026-01-01T00:00:00Z' }]) {
     Object.assign(hub.users.get(user.id), patch);
     assert.equal((await hub.post('/ingest/runs', token, { meta: META })).status, 403);
@@ -229,7 +227,7 @@ test('ingest auth: 401 without a valid token, 403 once its user lost access', ()
 // ---- Ingest ----------------------------------------------------------------------------------
 
 test('ingest: create, append, done, then read the run', () => withHub({ publicOrigin: 'https://hub.example.com/' }, async hub => {
-  const { session } = hub.member('editor@example.com', 'edit');
+  const { session } = hub.member('editor@example.com');
   const { token } = await hub.cliToken(session);
   const created = await hub.post('/ingest/runs', token, { meta: { ...META, label: 'nightly' }, lines: [event('begin', 1), 'garbage'] });
   assert.equal(created.status, 201);
@@ -268,7 +266,7 @@ test('ingest: create, append, done, then read the run', () => withHub({ publicOr
 }));
 
 test('ingest: an empty done call finishes a run; a lost write is safe to send again', () => withHub({}, async hub => {
-  const { session } = hub.member('editor@example.com', 'edit');
+  const { session } = hub.member('editor@example.com');
   const { token } = await hub.cliToken(session);
   const { id, url } = (await hub.post('/ingest/runs', token, { meta: META })).body;
   assert.equal(url, `/automation/runs/${id}`);
@@ -288,7 +286,7 @@ test('ingest: an empty done call finishes a run; a lost write is safe to send ag
 }));
 
 test('ingest: only the token that made the run can add lines; limits and bad bodies', () => withHub({}, async hub => {
-  const { session } = hub.member('editor@example.com', 'edit');
+  const { session } = hub.member('editor@example.com');
   const { token } = await hub.cliToken(session);
   const second = await hub.cliToken(session);
   const { id } = (await hub.post('/ingest/runs', token, { meta: META })).body;
@@ -311,7 +309,7 @@ test('ingest: only the token that made the run can add lines; limits and bad bod
 }));
 
 test('a running run reads as stale after 30 quiet minutes and recovers with new lines', () => withHub({}, async hub => {
-  const { session } = hub.member('editor@example.com', 'edit');
+  const { session } = hub.member('editor@example.com');
   const { token } = await hub.cliToken(session);
   const { id } = (await hub.post('/ingest/runs', token, { meta: META })).body;
   const status = async () => (await hub.call(`/runs/${id}`, { token: session })).body.run.status;
@@ -327,9 +325,8 @@ test('a running run reads as stale after 30 quiet minutes and recovers with new 
 // ---- Hub pages -------------------------------------------------------------------------------
 
 test('import: the sample file becomes a done run with meta from the file', () => withHub({}, async hub => {
-  const { session } = hub.member('editor@example.com', 'edit');
-  const viewer = hub.member('viewer@example.com', 'view');
-  assert.equal((await hub.post('/runs/import', viewer.session, { jsonl: SAMPLE })).status, 403);
+  const { session } = hub.member('editor@example.com');
+  const viewer = hub.member('viewer@example.com');
   const imported = await hub.post('/runs/import', session, { jsonl: SAMPLE, meta: { tool: 'momo-perf', label: 'from hub' } });
   assert.equal(imported.status, 201);
   assert.deepEqual(Object.keys(imported.body), ['id']);
@@ -345,7 +342,7 @@ test('import: the sample file becomes a done run with meta from the file', () =>
 }));
 
 test('import: limits, and reads page past 1000 rows and stop at 20000 events', () => withHub({}, async hub => {
-  const { session } = hub.member('editor@example.com', 'edit');
+  const { session } = hub.member('editor@example.com');
   const line = '{"v":1,"pkg":"p","ev":"end","name":"A","ms":1}\n';
   const { body } = await hub.post('/runs/import', session, { jsonl: line.repeat(20500) }); // about 1.2 MB of JSON
   const detail = (await hub.call(`/runs/${body.id}?events=1`, { token: session })).body;
@@ -357,7 +354,7 @@ test('import: limits, and reads page past 1000 rows and stop at 20000 events', (
 }));
 
 test('runs list: filters, paging and ?stats=1', () => withHub({}, async hub => {
-  const { session } = hub.member('editor@example.com', 'edit');
+  const { session } = hub.member('editor@example.com');
   const { token } = await hub.cliToken(session);
   const ids = [];
   for (const [pkg, plat] of [['promotion-hub', 'android'], ['native-widget', 'ios'], ['promotion-hub', 'ios']]) {
@@ -383,25 +380,51 @@ test('runs list: filters, paging and ?stats=1', () => withHub({}, async hub => {
   for (const bad of ['?limit=0', '?limit=x', '?plat=web', '?before=x']) assert.equal((await hub.call(`/runs${bad}`, { token: session })).status, 400);
 }));
 
-test('delete: own run with edit, any run with manage; reads need view', () => withHub({}, async hub => {
-  const author = hub.member('author@example.com', 'edit');
-  const other = hub.member('other@example.com', 'edit');
-  const manager = hub.member('manager@example.com', 'manage');
-  const none = hub.member('none@example.com', null);
-  const make = async () => (await hub.post('/runs/import', author.session, { jsonl: event('mark', 1) })).body.id;
+test('roles: a member deletes only own runs, owner and admins any run; blocked accounts and planned modules get 403', () => withHub({}, async hub => {
+  const author = hub.member('author@example.com');
+  const other = hub.member('other@example.com');
+  const bosses = [hub.member('owner@example.com', { hub_role: 'owner' }), hub.member('admin@example.com', { hub_role: 'admin' })];
+  const blocked = [hub.member('off@example.com', { status: 'disabled' }), hub.member('old@example.com', { expires_at: '2026-01-01T00:00:00Z' }),
+    hub.member('off.admin@example.com', { hub_role: 'admin', status: 'disabled' })];
+  const gone = hub.member('gone@example.com');
+  hub.users.delete(gone.user.id);
+  const make = async who => (await hub.post('/runs/import', who.session, { jsonl: event('mark', 1) })).body.id;
   const remove = (id, who) => hub.call(`/runs/${id}`, { method: 'DELETE', token: who.session });
-  const [a, b] = [await make(), await make()];
-  assert.equal((await hub.call('/runs', { token: none.session })).status, 403);
+
+  const own = await make(author);
   assert.equal((await hub.call('/runs')).status, 401);
-  assert.equal((await remove(a, other)).status, 403);
-  assert.equal((await remove(a, author)).status, 204);
-  assert.equal((await remove(b, manager)).status, 204);
-  assert.equal((await remove(b, manager)).status, 404);
+  assert.equal((await remove(own, other)).status, 403);
+  for (const who of [...blocked, gone]) {
+    for (const path of ['/runs', `/runs/${own}`, '/tokens', '/cli']) assert.equal((await hub.call(path, { token: who.session })).status, 403, path);
+    assert.equal((await hub.post('/runs/import', who.session, { jsonl: event('mark', 1) })).status, 403);
+    assert.equal((await hub.post('/tokens', who.session, { name: 'x' })).status, 403);
+    assert.equal((await remove(own, who)).status, 403);
+  }
+  assert.equal((await remove(own, author)).status, 204);
+  for (const boss of bosses) {
+    const id = await make(author);
+    assert.equal((await remove(id, boss)).status, 204);
+    assert.equal((await remove(id, boss)).status, 404);
+  }
+
+  // A run uploaded with a token belongs to the token's owner, who may delete it.
+  const { token } = await hub.cliToken(author.session);
+  const uploaded = (await hub.post('/ingest/runs', token, { meta: META, lines: [event('mark', 1)], done: true })).body.id;
+  assert.equal((await remove(uploaded, other)).status, 403);
+  assert.equal((await remove(uploaded, author)).status, 204);
   assert.equal(hub.rows().events.length, 0);
+
+  hub.modules[0].status = 'planned';
+  for (const path of ['/runs', '/tokens']) {
+    assert.equal((await hub.call(path, { token: author.session })).status, 403);
+    for (const boss of bosses) assert.equal((await hub.call(path, { token: boss.session })).status, 200);
+  }
+  const bossToken = (await hub.cliToken(bosses[1].session)).token;
+  assert.equal((await hub.post('/ingest/runs', bossToken, { meta: META })).status, 201);
 }));
 
 test('a missing migration answers 503', () => withHub({}, async hub => {
-  const { session } = hub.member('viewer@example.com', 'view');
+  const { session } = hub.member('viewer@example.com');
   hub.store.listRuns = async () => { throw { code: 'PGRST205', message: 'no table' }; };
   assert.equal((await hub.call('/runs', { token: session })).status, 503);
 }));
@@ -425,8 +448,8 @@ test('cli: 503 until the package exists, then its JSON form, kept in memory', as
   const file = join(dir, 'momo-perf.tgz');
   try {
     await withHub({ readCliPackage: createCliPackageReader(file) }, async hub => {
-      const { session } = hub.member('viewer@example.com', 'view');
-      const none = hub.member('none@example.com', null);
+      const { session } = hub.member('viewer@example.com');
+      const none = hub.member('none@example.com', { status: 'disabled' });
       const missing = await hub.call('/cli', { token: session });
       assert.equal(missing.status, 503);
       assert.match(missing.body.error, /momo-perf chưa có/);

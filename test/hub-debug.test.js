@@ -10,16 +10,14 @@ const OWNER = 'owner@example.com';
 const SECRET = 'test-secret-that-is-long-enough-1234567890';
 
 function memoryStore() {
-  const users = new Map(); let access = []; const sessions = new Map(); let events = []; let nextId = 1;
-  const modules = [{ id: 'miniapp', name: 'Miniapp', status: 'planned', sort_order: 4 }];
+  const users = new Map(); const sessions = new Map(); let events = []; let nextId = 1;
+  const modules = [{ id: 'miniapp', name: 'Miniapp', status: 'beta', sort_order: 4 }];
   const clone = value => value && structuredClone(value);
   return {
-    sessions, users,
+    sessions, users, modules,
     async findUserByEmail(email) { return clone([...users.values()].find(u => u.email === email) || null); },
     async createUsers(rows) { return rows.map(row => { const u = { id: randomUUID(), expires_at: null, ...row }; users.set(u.id, u); return clone(u); }); },
     async updateUser(id, patch) { Object.assign(users.get(id), patch); return clone(users.get(id)); },
-    async listAccess(userId) { return access.filter(r => !userId || r.user_id === userId).map(clone); },
-    async setAccess(row) { access.push({ ...row }); },
     async listModules() { return clone(modules); },
     async listTools() { return []; },
     async latestRequest() { return null; },
@@ -58,10 +56,7 @@ async function start() {
     return { status: response.status, body: text ? JSON.parse(text) : null };
   };
   const login = async email => (await call('/auth/google', { method: 'POST', body: { credential: `google:${email}` } })).body.token;
-  const addMember = async (email, level) => {
-    const [user] = await store.createUsers([{ email, hub_role: 'member', status: 'active' }]);
-    if (level) await store.setAccess({ user_id: user.id, module_id: 'miniapp', level });
-  };
+  const addMember = (email, patch = {}) => store.createUsers([{ email, hub_role: 'member', status: 'active', ...patch }]);
   return { store, call, login, addMember, tick: ms => { clock = new Date(clock.getTime() + ms); }, close: () => new Promise(resolve => server.close(resolve)) };
 }
 
@@ -110,14 +105,15 @@ test('session flow: create, ingest without login, poll with after, end', async (
   } finally { await hub.close(); }
 });
 
-test('access: needs miniapp view; sessions are private to their owner; codes expire', async () => {
+test('access: any active member while the module is open; sessions are private to their owner; codes expire', async () => {
   const hub = await start();
   try {
-    await hub.addMember('noaccess@example.com', null);
-    await hub.addMember('viewer@example.com', 'view');
-    await hub.addMember('other@example.com', 'view');
-    const none = await hub.login('noaccess@example.com');
-    assert.equal((await hub.call('/debug/sessions', { method: 'POST', token: none })).status, 403);
+    await hub.addMember('disabled@example.com', { status: 'disabled' });
+    await hub.addMember('viewer@example.com');
+    await hub.addMember('other@example.com');
+    for (const email of ['disabled@example.com', 'stranger@example.com']) {
+      assert.equal((await hub.call('/debug/sessions', { method: 'POST', token: await hub.login(email) })).status, 403);
+    }
     assert.equal((await hub.call('/debug/sessions', { method: 'POST' })).status, 401);
 
     const viewer = await hub.login('viewer@example.com');
@@ -127,6 +123,12 @@ test('access: needs miniapp view; sessions are private to their owner; codes exp
     // The owner of the hub sees everyone's sessions
     const owner = await hub.login(OWNER);
     assert.equal((await hub.call(`/debug/sessions/${code}/events`, { token: owner })).status, 200);
+
+    // Planned again: closed for members, open for the owner.
+    hub.store.modules[0].status = 'planned';
+    assert.equal((await hub.call(`/debug/sessions/${code}/events`, { token: viewer })).status, 403);
+    assert.equal((await hub.call(`/debug/sessions/${code}/events`, { token: owner })).status, 200);
+    hub.store.modules[0].status = 'beta';
 
     hub.tick(4 * 3600_000 + 1);
     assert.equal((await hub.call(`/debug/ingest/${code}`, { method: 'POST', body: { type: 'log' } })).status, 404);

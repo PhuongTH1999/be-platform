@@ -5,21 +5,27 @@ import express from 'express';
 import { createHubRouter, createAuthMiddleware, hubErrorHandler, ConfigError } from '../hub-access/src/routes.js';
 import { createGoogleVerifier, GoogleTokenError } from '../hub-access/src/google.js';
 import { createSessions } from '../hub-access/src/session.js';
-import { canSetLevel, canChangeRole, canManageMember, levelFor } from '../hub-access/src/access.js';
+import { canChangeRole, canManageMember, levelFor } from '../hub-access/src/access.js';
 
 const OWNER = 'phuong.tran18@mservice.com.vn';
 const SECRET = 'test-secret-that-is-long-enough-1234567890';
 
+const ALL_MANAGE = { cornerstone: 'manage', promotion: 'manage', automation: 'manage' };
+const MEMBER_ACCESS = { cornerstone: 'edit', promotion: 'none', automation: 'edit' };
+const NO_ACCESS = { cornerstone: 'none', promotion: 'none', automation: 'none' };
+
+// No hub_module_access here: any code that still reads or writes levels per module fails.
 function memoryStore() {
-  const users = new Map(); let access = []; const requests = new Map(); const auditLog = [];
+  const users = new Map(); const requests = new Map(); const auditLog = [];
   const modules = [
     { id: 'cornerstone', name: 'Cornerstone', status: 'live', sort_order: 1 },
-    { id: 'promotion', name: 'Promotion', status: 'planned', sort_order: 2 }
+    { id: 'promotion', name: 'Promotion', status: 'planned', sort_order: 2 },
+    { id: 'automation', name: 'Automation', status: 'beta', sort_order: 3 }
   ];
   const tools = [{ id: 'cornerstone.docs', module_id: 'cornerstone', name: 'Docs', min_level: 'view', sort_order: 1 }];
   const clone = value => value && structuredClone(value);
   return {
-    users, auditLog,
+    users, auditLog, requests, modules,
     async findUserByEmail(email) { return clone([...users.values()].find(user => user.email === email) || null); },
     async getUser(id) { return clone(users.get(id) || null); },
     async listUsers() { return [...users.values()].map(clone); },
@@ -31,10 +37,7 @@ function memoryStore() {
       });
     },
     async updateUser(id, patch) { if (!users.has(id)) return null; Object.assign(users.get(id), patch); return clone(users.get(id)); },
-    async deleteUser(id) { const user = users.get(id); users.delete(id); access = access.filter(row => row.user_id !== id); return user ? { id } : null; },
-    async listAccess(userId) { return access.filter(row => !userId || row.user_id === userId).map(clone); },
-    async setAccess(row) { access = access.filter(r => !(r.user_id === row.user_id && r.module_id === row.module_id)); access.push({ ...row }); },
-    async removeAccess(userId, moduleId) { access = access.filter(r => !(r.user_id === userId && r.module_id === moduleId)); },
+    async deleteUser(id) { const user = users.get(id); users.delete(id); return user ? { id } : null; },
     async listModules() { return clone(modules); },
     async listTools() { return clone(tools); },
     async latestRequest(email) { return clone([...requests.values()].filter(r => r.email === email).at(-1) || null); },
@@ -78,13 +81,13 @@ test('sign-in: owner bootstrap, unknown people get not_member, bad tokens are re
     const owner = await hub.login(OWNER.toUpperCase());
     assert.equal(owner.state, 'active');
     assert.equal(owner.user.hub_role, 'owner');
-    assert.deepEqual(owner.access, { cornerstone: 'manage', promotion: 'manage' });
+    assert.deepEqual(owner.access, ALL_MANAGE);
     assert.equal(typeof owner.token, 'string');
 
     const stranger = await hub.login('someone@gmail.com');
     assert.equal(stranger.state, 'not_member');
     assert.equal(stranger.user, null);
-    assert.deepEqual(stranger.access, { cornerstone: 'none', promotion: 'none' });
+    assert.deepEqual(stranger.access, NO_ACCESS);
     assert.equal((await hub.call('/members', { token: stranger.token })).status, 403);
 
     assert.equal((await hub.call('/auth/google', { method: 'POST', body: { credential: 'forged' } })).status, 401);
@@ -98,48 +101,75 @@ test('sign-in: owner bootstrap, unknown people get not_member, bad tokens are re
   } finally { await hub.close(); }
 });
 
-test('owner adds members with levels; members and managers are limited', async () => {
+test('owner and admins add members; a member cannot manage anyone', async () => {
   const hub = await start();
   try {
     const owner = await hub.login(OWNER);
-    const add = await hub.call('/members', { method: 'POST', token: owner.token, body: {
-      emails: ['Binh@gmail.com', 'chi@mservice.com.vn', 'binh@gmail.com'], access: { cornerstone: 'edit' }
-    } });
+    const add = await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['Binh@gmail.com', 'chi@mservice.com.vn', 'binh@gmail.com'] } });
     assert.equal(add.status, 201);
-    assert.deepEqual(add.body.added.map(user => user.email), ['binh@gmail.com', 'chi@mservice.com.vn']);
+    assert.deepEqual(add.body.added.map(user => [user.email, user.hub_role]), [['binh@gmail.com', 'member'], ['chi@mservice.com.vn', 'member']]);
     const again = await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['binh@gmail.com'] } });
     assert.deepEqual(again.body.skipped, ['binh@gmail.com']);
-    for (const body of [{ emails: [] }, { emails: ['not-an-email'] }, { emails: ['a@b.co'], access: { nope: 'view' } }, { emails: ['a@b.co'], access: { cornerstone: 'god' } }, { emails: ['a@b.co'], hub_role: 'owner' }]) {
+    for (const body of [{ emails: [] }, { emails: ['not-an-email'] }, { emails: ['a@b.co'], hub_role: 'owner' }]) {
       assert.equal((await hub.call('/members', { method: 'POST', token: owner.token, body })).status, 400, JSON.stringify(body));
     }
 
     const binh = await hub.login('binh@gmail.com');
     assert.equal(binh.state, 'active');
-    assert.deepEqual(binh.access, { cornerstone: 'edit', promotion: 'none' });
-    assert.equal((await hub.call('/members', { token: binh.token })).status, 403);
+    assert.deepEqual(binh.access, MEMBER_ACCESS);
 
-    const list = await hub.call('/members', { token: owner.token });
-    const chi = list.body.members.find(member => member.email === 'chi@mservice.com.vn');
-    const binhId = list.body.members.find(member => member.email === 'binh@gmail.com').id;
+    const list = (await hub.call('/members', { token: owner.token })).body;
+    assert.deepEqual(list.permissions, { hub_role: 'owner', managed: ['cornerstone', 'promotion', 'automation'] });
+    const idOf = email => list.members.find(member => member.email === email).id;
+    assert.deepEqual(list.members.find(member => member.email === 'binh@gmail.com').access, MEMBER_ACCESS);
+    assert.deepEqual(list.members.find(member => member.email === OWNER).access, ALL_MANAGE);
 
-    // Make Binh manager of Cornerstone, then check what a manager may do.
-    assert.equal((await hub.call(`/members/${binhId}/access/cornerstone`, { method: 'PUT', token: owner.token, body: { level: 'manage' } })).status, 200);
-    assert.equal((await hub.call('/members', { token: binh.token })).status, 200);
-    assert.equal((await hub.call(`/members/${chi.id}/access/cornerstone`, { method: 'PUT', token: binh.token, body: { level: 'view' } })).status, 200);
-    assert.equal((await hub.call(`/members/${chi.id}/access/cornerstone`, { method: 'PUT', token: binh.token, body: { level: 'manage' } })).status, 403);
-    assert.equal((await hub.call(`/members/${chi.id}/access/promotion`, { method: 'PUT', token: binh.token, body: { level: 'view' } })).status, 403);
-    assert.equal((await hub.call(`/members/${binhId}/access/cornerstone`, { method: 'PUT', token: binh.token, body: { level: 'edit' } })).status, 403);
-    assert.equal((await hub.call(`/members/${chi.id}`, { method: 'DELETE', token: binh.token })).status, 403);
-    const managerAdd = await hub.call('/members', { method: 'POST', token: binh.token, body: { emails: ['dung@gmail.com'], access: { cornerstone: 'view' } } });
-    assert.equal(managerAdd.status, 201);
-    assert.equal((await hub.call('/members', { method: 'POST', token: binh.token, body: { emails: ['e@gmail.com'], access: { promotion: 'view' } } })).status, 403);
-    assert.equal((await hub.call('/members', { method: 'POST', token: binh.token, body: { emails: ['e@gmail.com'], hub_role: 'admin' } })).status, 403);
+    const asker = await hub.login('asker@gmail.com');
+    const request = (await hub.call('/access-requests', { method: 'POST', token: asker.token, body: {} })).body.request;
+    const chi = idOf('chi@mservice.com.vn');
+    for (const [method, path, body] of [
+      ['GET', '/members'], ['POST', '/members', { emails: ['e@gmail.com'] }], ['PATCH', `/members/${chi}`, { status: 'disabled' }],
+      ['PATCH', `/members/${chi}`, { hub_role: 'admin' }], ['DELETE', `/members/${chi}`], ['PUT', `/members/${chi}/access/cornerstone`, { level: 'view' }],
+      ['GET', '/access-requests'], ['POST', `/access-requests/${request.id}/approve`, {}], ['POST', `/access-requests/${request.id}/reject`], ['GET', '/audit']
+    ]) assert.equal((await hub.call(path, { method, token: binh.token, body })).status, 403, `${method} ${path}`);
+    assert.equal(hub.store.users.size, 3);
+    assert.equal(hub.store.requests.get(request.id).status, 'pending');
 
     // Removing a member takes effect on the next request, even with a valid session.
-    assert.equal((await hub.call(`/members/${binhId}`, { method: 'DELETE', token: owner.token })).status, 204);
-    assert.equal((await hub.call('/members', { token: binh.token })).status, 403);
-    assert.equal((await hub.call('/auth/me', { token: binh.token })).body.state, 'not_member');
+    assert.equal((await hub.call(`/members/${idOf('binh@gmail.com')}`, { method: 'DELETE', token: owner.token })).status, 204);
+    const gone = (await hub.call('/auth/me', { token: binh.token })).body;
+    assert.equal(gone.state, 'not_member');
+    assert.deepEqual(gone.access, NO_ACCESS);
     assert.ok(hub.store.auditLog.some(entry => entry.action === 'member.remove' && entry.target === 'binh@gmail.com'));
+  } finally { await hub.close(); }
+});
+
+test('App Hub tabs from before the change: levels are ignored, and never look like a stricter level was saved', async () => {
+  const hub = await start();
+  try {
+    const owner = await hub.login(OWNER);
+    const added = await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['old@gmail.com'], hub_role: 'member', access: { cornerstone: 'view' }, expires_at: null } });
+    assert.equal(added.status, 201);
+    const member = await hub.login('old@gmail.com');
+    assert.deepEqual(member.access, MEMBER_ACCESS);
+
+    for (const level of ['none', 'view', 'edit', 'manage']) {
+      const set = await hub.call(`/members/${added.body.added[0].id}/access/cornerstone`, { method: 'PUT', token: owner.token, body: { level } });
+      assert.equal(set.status, 410, level);
+      assert.match(set.body.error, /tải lại trang/);
+    }
+    const refused = await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['kept.out@gmail.com'], access: { cornerstone: 'edit', automation: 'none' } } });
+    assert.equal(refused.status, 410);
+    assert.equal(hub.store.users.size, 2);
+
+    const asker = await hub.login('asker@gmail.com');
+    const { request } = (await hub.call('/access-requests', { method: 'POST', token: asker.token, body: { modules: ['cornerstone'], reason: '' } })).body;
+    assert.deepEqual(request.modules, ['cornerstone']);
+    const approve = access => hub.call(`/access-requests/${request.id}/approve`, { method: 'POST', token: owner.token, body: { access, expires_at: null } });
+    assert.equal((await approve({ cornerstone: 'none' })).status, 410);
+    assert.equal((await hub.call('/auth/me', { token: asker.token })).body.state, 'not_member');
+    assert.equal((await approve({ cornerstone: 'view' })).status, 200);
+    assert.deepEqual((await hub.call('/auth/me', { token: asker.token })).body.access, MEMBER_ACCESS);
   } finally { await hub.close(); }
 });
 
@@ -148,9 +178,9 @@ test('roles: only the owner manages admins, nobody edits the owner', async () =>
   try {
     const owner = await hub.login(OWNER);
     await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['an@gmail.com'], hub_role: 'admin' } });
-    await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['giang@gmail.com'], access: { promotion: 'view' } } });
+    await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['giang@gmail.com'] } });
     const admin = await hub.login('an@gmail.com');
-    assert.deepEqual(admin.access, { cornerstone: 'manage', promotion: 'manage' });
+    assert.deepEqual(admin.access, ALL_MANAGE);
     const { members } = (await hub.call('/members', { token: admin.token })).body;
     const id = email => members.find(member => member.email === email).id;
 
@@ -173,32 +203,35 @@ test('access requests: a stranger asks, the owner approves; expired members can 
   try {
     const owner = await hub.login(OWNER);
     const lan = await hub.login('lan@gmail.com');
-    assert.equal((await hub.call('/access-requests', { method: 'POST', token: lan.token, body: { modules: [] } })).status, 400);
-    assert.equal((await hub.call('/access-requests', { method: 'POST', token: lan.token, body: { modules: ['nope'] } })).status, 400);
-    const sent = await hub.call('/access-requests', { method: 'POST', token: lan.token, body: { modules: ['cornerstone'], reason: 'QC' } });
+    for (const modules of [['nope'], 'cornerstone']) {
+      assert.equal((await hub.call('/access-requests', { method: 'POST', token: lan.token, body: { modules } })).status, 400);
+    }
+    const sent = await hub.call('/access-requests', { method: 'POST', token: lan.token, body: { reason: 'QC' } });
     assert.equal(sent.status, 201);
+    assert.deepEqual(sent.body.request.modules, []);
     const resent = await hub.call('/access-requests', { method: 'POST', token: lan.token, body: { modules: ['cornerstone', 'promotion'] } });
     assert.equal(resent.body.request.id, sent.body.request.id, 'one pending request per person');
     assert.equal((await hub.call('/auth/me', { token: lan.token })).body.request.status, 'pending');
 
     const pending = (await hub.call('/access-requests', { token: owner.token })).body.requests;
     assert.equal(pending.length, 1);
-    const approve = await hub.call(`/access-requests/${pending[0].id}/approve`, { method: 'POST', token: owner.token, body: { access: { cornerstone: 'view' } } });
+    const approve = await hub.call(`/access-requests/${pending[0].id}/approve`, { method: 'POST', token: owner.token, body: { hub_role: 'admin' } });
     assert.equal(approve.status, 200);
+    assert.equal(approve.body.member.hub_role, 'member', 'approving never makes an admin');
     assert.equal((await hub.call(`/access-requests/${pending[0].id}/approve`, { method: 'POST', token: owner.token, body: {} })).status, 409);
     const me = (await hub.call('/auth/me', { token: lan.token })).body;
-    assert.equal(me.state, 'active'); assert.equal(me.access.cornerstone, 'view');
+    assert.equal(me.state, 'active'); assert.deepEqual(me.access, MEMBER_ACCESS);
     assert.equal((await hub.call('/access-requests', { method: 'POST', token: lan.token, body: { modules: ['promotion'] } })).status, 409);
 
     // Expire Lan, then she asks again and is reactivated.
     const member = [...hub.store.users.values()].find(user => user.email === 'lan@gmail.com');
     member.expires_at = '2001-01-01T00:00:00.000Z';
     assert.equal((await hub.call('/auth/me', { token: lan.token })).body.state, 'expired');
-    const again = await hub.call('/access-requests', { method: 'POST', token: lan.token, body: { modules: ['cornerstone'] } });
+    const again = await hub.call('/access-requests', { method: 'POST', token: lan.token, body: {} });
     assert.equal(again.status, 201);
-    assert.equal((await hub.call(`/access-requests/${again.body.request.id}/approve`, { method: 'POST', token: owner.token, body: { access: { cornerstone: 'edit' } } })).status, 200);
+    assert.equal((await hub.call(`/access-requests/${again.body.request.id}/approve`, { method: 'POST', token: owner.token, body: {} })).status, 200);
     const back = (await hub.call('/auth/me', { token: lan.token })).body;
-    assert.equal(back.state, 'active'); assert.equal(back.access.cornerstone, 'edit');
+    assert.equal(back.state, 'active'); assert.deepEqual(back.access, MEMBER_ACCESS);
 
     const minh = await hub.login('minh@gmail.com');
     const request = await hub.call('/access-requests', { method: 'POST', token: minh.token, body: { modules: ['promotion'] } });
@@ -214,25 +247,40 @@ test('access requests: a stranger asks, the owner approves; expired members can 
 test('requireAccess protects routes of other projects; missing config answers 503', async () => {
   const store = memoryStore();
   const sessions = createSessions({ secret: SECRET });
-  const [owner, viewer] = await store.createUsers([
-    { email: OWNER, hub_role: 'owner', status: 'active' }, { email: 'v@gmail.com', hub_role: 'member', status: 'active' }
-  ]);
-  await store.setAccess({ user_id: viewer.id, module_id: 'cornerstone', level: 'view' });
+  const people = { owner: {}, admin: {}, member: {}, disabled: { status: 'disabled' }, expired: { expires_at: '2001-01-01T00:00:00.000Z' },
+    disabledAdmin: { hub_role: 'admin', status: 'disabled' }, expiredAdmin: { hub_role: 'admin', expires_at: '2001-01-01T00:00:00.000Z' } };
+  await store.createUsers(Object.entries(people).map(([name, patch]) => ({
+    email: `${name.toLowerCase()}@gmail.com`, hub_role: name === 'owner' || name === 'admin' ? name : 'member', status: 'active', ...patch
+  })));
   const deps = { store, sessions, now: () => new Date() };
   const { requireAccess } = createAuthMiddleware(() => deps);
   const app = express();
-  app.patch('/edit', ...requireAccess('cornerstone', 'edit'), (_req, res) => res.json({ ok: true }));
+  for (const moduleId of ['cornerstone', 'automation', 'promotion', 'unknown']) {
+    for (const level of ['view', 'edit', 'manage']) app.patch(`/${moduleId}/${level}`, ...requireAccess(moduleId, level), (_req, res) => res.json({ ok: true }));
+  }
   app.use('/broken', createHubRouter(() => { throw new ConfigError('Missing GOOGLE_CLIENT_ID'); }));
   app.use(hubErrorHandler);
   const server = app.listen(0, '127.0.0.1');
   await new Promise(resolve => server.once('listening', resolve));
   const base = `http://127.0.0.1:${server.address().port}`;
-  const patch = token => fetch(base + '/edit', { method: 'PATCH', headers: token ? { Authorization: `Bearer ${token}` } : {} });
+  const patch = async (path, token) => (await fetch(base + path, { method: 'PATCH', headers: token ? { Authorization: `Bearer ${token}` } : {} })).status;
+  const as = name => sessions.issue({ email: `${name.toLowerCase()}@gmail.com` });
   try {
-    assert.equal((await patch()).status, 401);
-    assert.equal((await patch(sessions.issue({ email: 'v@gmail.com' }))).status, 403);
-    assert.equal((await patch(sessions.issue({ email: OWNER }))).status, 200);
-    assert.equal(owner.hub_role, 'owner');
+    assert.equal(await patch('/cornerstone/view'), 401);
+    const levels = ['view', 'edit', 'manage'];
+    const statuses = async (moduleId, name) => Promise.all(levels.map(level => patch(`/${moduleId}/${level}`, as(name))));
+    for (const moduleId of ['cornerstone', 'automation', 'promotion']) {
+      for (const name of ['owner', 'admin']) assert.deepEqual(await statuses(moduleId, name), [200, 200, 200], `${name} ${moduleId}`);
+      assert.deepEqual(await statuses(moduleId, 'member'), moduleId === 'promotion' ? [403, 403, 403] : [200, 200, 403], `member ${moduleId}`);
+      for (const name of ['disabled', 'expired', 'disabledAdmin', 'expiredAdmin', 'stranger']) {
+        assert.deepEqual(await statuses(moduleId, name), [403, 403, 403], `${name} ${moduleId}`);
+      }
+    }
+    assert.deepEqual(await statuses('unknown', 'member'), [403, 403, 403]);
+    // A broken module list must not lock out the owner or admins.
+    store.listModules = async () => { throw new Error('down'); };
+    assert.deepEqual(await statuses('cornerstone', 'owner'), [200, 200, 200]);
+    assert.deepEqual(await statuses('cornerstone', 'admin'), [200, 200, 200]);
     const broken = await fetch(base + '/broken/auth/me', { headers: { Authorization: 'Bearer x' } });
     assert.equal(broken.status, 503);
     assert.doesNotMatch(await broken.text(), /GOOGLE_CLIENT_ID/);
@@ -243,14 +291,14 @@ test('permission rules', () => {
   const now = new Date();
   const owner = { id: 'o', hub_role: 'owner', status: 'active' };
   const admin = { id: 'a', hub_role: 'admin', status: 'active' };
-  const manager = { id: 'm', hub_role: 'member', status: 'active' };
   const member = { id: 'x', hub_role: 'member', status: 'active' };
-  const rows = [{ user_id: 'm', module_id: 'cornerstone', level: 'manage' }];
-  assert.equal(levelFor({ ...member, expires_at: '2000-01-01' }, [], 'cornerstone', now), 'none');
-  assert.equal(levelFor({ ...admin, status: 'disabled' }, [], 'cornerstone', now), 'none');
-  assert.equal(canSetLevel({ actor: manager, actorRows: rows, target: member, moduleId: 'cornerstone', level: 'edit', now }), true);
-  assert.equal(canSetLevel({ actor: manager, actorRows: rows, target: member, moduleId: 'cornerstone', currentLevel: 'manage', level: 'view', now }), false);
-  assert.equal(canSetLevel({ actor: admin, actorRows: [], target: admin, moduleId: 'cornerstone', level: 'view', now }), false);
+  const levels = user => ['live', 'beta', 'planned', 'typo'].map(status => levelFor(user, { id: 'x', status }, now));
+  assert.deepEqual(levels(owner), ['manage', 'manage', 'manage', 'manage']);
+  assert.deepEqual(levels(admin), ['manage', 'manage', 'manage', 'manage']);
+  assert.deepEqual(levels(member), ['edit', 'edit', 'none', 'none']);
+  for (const user of [null, { ...member, hub_role: 'guest' }, { ...member, status: 'disabled' }, { ...member, expires_at: '2000-01-01' }, { ...admin, status: 'disabled' }, { ...admin, expires_at: '2000-01-01' }]) {
+    assert.deepEqual(levels(user), ['none', 'none', 'none', 'none']);
+  }
   assert.equal(canChangeRole({ actor: admin, target: member, role: 'admin', now }), false);
   assert.equal(canChangeRole({ actor: owner, target: member, role: 'owner', now }), false);
   assert.equal(canManageMember({ actor: admin, target: admin, now }), false);
@@ -304,36 +352,51 @@ test('sessions expire and reject tampering', () => {
   assert.throws(() => sessions.verify(token), /expired/);
 });
 
-test('module managers only see and review requests and members of their own modules', async () => {
+test('access requests: admins review them; a former admin comes back as a member, approved by the owner only', async () => {
   const hub = await start();
   try {
     const owner = await hub.login(OWNER);
-    await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['promo.lead@gmail.com'], access: { promotion: 'manage' } } });
-    await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['cns.dev@gmail.com'], access: { cornerstone: 'edit' } } });
-    await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['promo.qc@gmail.com'], access: { promotion: 'view' } } });
-    const lead = await hub.login('promo.lead@gmail.com');
+    await hub.call('/members', { method: 'POST', token: owner.token, body: { emails: ['an@gmail.com', 'cuong@gmail.com'], hub_role: 'admin' } });
+    const admin = await hub.login('an@gmail.com');
+    const former = await hub.login('cuong@gmail.com');
+    const row = [...hub.store.users.values()].find(user => user.email === 'cuong@gmail.com');
+    const ask = async token => (await hub.call('/access-requests', { method: 'POST', token, body: {} })).body.request.id;
+    const approve = (id, token) => hub.call(`/access-requests/${id}/approve`, { method: 'POST', token, body: {} });
+    const role = async token => { const { state, user } = (await hub.call('/auth/me', { token })).body; return [state, user.hub_role]; };
 
-    const seen = (await hub.call('/members', { token: lead.token })).body.members.map(member => member.email);
-    assert.deepEqual(seen.sort(), ['promo.lead@gmail.com', 'promo.qc@gmail.com']);
+    for (const patch of [{ status: 'disabled' }, { status: 'active', expires_at: '2001-01-01T00:00:00.000Z' }]) {
+      Object.assign(row, { hub_role: 'admin', ...patch });
+      const id = await ask(former.token);
+      assert.equal((await approve(id, admin.token)).status, 403);
+      assert.equal(row.hub_role, 'admin');
+      const approved = await approve(id, owner.token);
+      assert.equal(approved.status, 200);
+      assert.equal(approved.body.member.hub_role, 'member');
+      assert.deepEqual(await role(former.token), ['active', 'member']);
+    }
+    assert.equal((await hub.call('/members', { token: former.token })).status, 403);
+    assert.equal(hub.store.auditLog.at(-1).detail.from_role, 'admin');
 
-    const cnsAsker = await hub.login('x@gmail.com');
-    const cnsRequest = (await hub.call('/access-requests', { method: 'POST', token: cnsAsker.token, body: { modules: ['cornerstone'] } })).body.request;
-    const bothAsker = await hub.login('y@gmail.com');
-    const bothRequest = (await hub.call('/access-requests', { method: 'POST', token: bothAsker.token, body: { modules: ['cornerstone', 'promotion'] } })).body.request;
+    // Re-enabled from the members list while the request was still open: approving it does not take the role away.
+    Object.assign(row, { hub_role: 'admin', status: 'disabled' });
+    const open = await ask(former.token);
+    assert.equal((await hub.call(`/members/${row.id}`, { method: 'PATCH', token: owner.token, body: { status: 'active' } })).status, 200);
+    assert.equal((await approve(open, owner.token)).status, 200);
+    assert.deepEqual(await role(former.token), ['active', 'admin']);
 
-    const listed = (await hub.call('/access-requests', { token: lead.token })).body.requests.map(request => request.id);
-    assert.deepEqual(listed, [bothRequest.id]);
-    assert.equal((await hub.call('/access-requests', { token: owner.token })).body.requests.length, 2);
-    assert.equal((await hub.call(`/access-requests/${cnsRequest.id}/reject`, { method: 'POST', token: lead.token })).status, 404);
-    assert.equal((await hub.call(`/access-requests/${cnsRequest.id}/approve`, { method: 'POST', token: lead.token, body: { access: { promotion: 'view' } } })).status, 404);
-    assert.equal((await hub.call(`/access-requests/${bothRequest.id}/approve`, { method: 'POST', token: lead.token, body: { access: { cornerstone: 'view' } } })).status, 403);
-    assert.equal((await hub.call(`/access-requests/${bothRequest.id}/approve`, { method: 'POST', token: lead.token, body: { access: { promotion: 'view' } } })).status, 200);
-    assert.equal((await hub.call('/auth/me', { token: bothAsker.token })).body.access.promotion, 'view');
-
+    // Plain members and new people: an admin is enough.
+    Object.assign(row, { hub_role: 'member', status: 'disabled' });
+    const id = await ask(former.token);
     // Editing a pending request does not add audit rows.
     const before = hub.store.auditLog.length;
-    await hub.call('/access-requests', { method: 'POST', token: cnsAsker.token, body: { modules: ['cornerstone'], reason: 'again' } });
+    await ask(former.token);
     assert.equal(hub.store.auditLog.length, before);
+    assert.equal((await approve(id, admin.token)).status, 200);
+    const fresh = await hub.login('new@gmail.com');
+    const freshId = await ask(fresh.token);
+    assert.deepEqual((await hub.call('/access-requests', { token: admin.token })).body.requests.map(item => item.id), [freshId]);
+    assert.equal((await approve(freshId, admin.token)).status, 200);
+    assert.deepEqual(await role(fresh.token), ['active', 'member']);
   } finally { await hub.close(); }
 });
 

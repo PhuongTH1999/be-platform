@@ -1,7 +1,7 @@
 import express from 'express';
 import { createHash } from 'node:crypto';
-import { isActive, levelFor, rank } from '../../hub-access/src/access.js';
-import { HttpError, hubErrorHandler, wrap } from '../../hub-access/src/routes.js';
+import { isHubAdmin, rank } from '../../hub-access/src/access.js';
+import { HttpError, hubErrorHandler, moduleLevel, wrap } from '../../hub-access/src/routes.js';
 import {
   MAX_LINES_PER_CALL, MAX_RUN_LINES, isObject, isPlat, mergeRun, metaColumns, metaFromLines, parseLines, text
 } from './events.js';
@@ -12,7 +12,7 @@ import { MAX_ACTIVE_TOKENS, TOKEN_DAYS, hashToken, isUsable, newToken, readBeare
 //
 //   Hub user   GET    /runs, /runs/:id                 benchmark runs (automation: view)
 //              POST   /runs/import                     upload a JSONL file (automation: edit)
-//              DELETE /runs/:id                        own run with edit, any run with manage
+//              DELETE /runs/:id                        own run; any run for owner and admins
 //              GET / POST / DELETE  /tokens            own upload tokens (automation: edit)
 //              GET    /cli                             the momo-perf package to install (automation: view)
 //   momo-perf  POST   /ingest/runs                     create a run; `Authorization: Bearer mp_…`
@@ -185,17 +185,16 @@ export function createAutomationRouter(getDeps, { requireAccess }) {
   }));
 
   router.delete('/runs/:id', ...canEdit, wrap(async (req, res) => {
-    const { store, now } = getDeps();
+    const { store } = getDeps();
     const run = await findRun(req.params.id);
-    const canManage = rank(levelFor(req.actor, req.actorRows, MODULE, now())) >= rank('manage');
-    if (run.user_id !== req.actor.id && !canManage) fail(403, 'Bạn chỉ xoá được lần chạy của mình');
+    if (run.user_id !== req.actor.id && !isHubAdmin(req.actor)) fail(403, 'Bạn chỉ xoá được lần chạy của mình');
     await store.deleteRun(run.id);
     res.status(204).end();
   }));
 
   // JSON with base64 data instead of a binary body, so the Lambda adapter and gateway need no binary settings.
   router.get('/cli', ...canView, wrap(async (_req, res) => {
-    const cli = await getDeps().readCliPackage() || fail(503, 'Gói momo-perf chưa có trên máy chủ. Hãy báo người quản lý mảng Automation');
+    const cli = await getDeps().readCliPackage() || fail(503, 'Gói momo-perf chưa có trên máy chủ. Hãy báo Admin của App Hub');
     res.set('Cache-Control', 'no-store').json(cli);
   }));
 
@@ -238,8 +237,7 @@ export function createAutomationRouter(getDeps, { requireAccess }) {
     const token = secret ? await store.findTokenByHash(hashToken(secret)) : null;
     if (!isUsable(token, at)) fail(401, 'Token không hợp lệ, đã hết hạn hoặc đã bị thu hồi');
     const user = await hubStore.getUser(token.user_id);
-    const rows = isActive(user, at) ? await hubStore.listAccess(user.id) : [];
-    if (rank(levelFor(user, rows, MODULE, at)) < rank('edit')) fail(403, 'Chủ token không còn quyền tải lên ở mảng Automation');
+    if (rank(await moduleLevel(hubStore, user, MODULE, at)) < rank('edit')) fail(403, 'Chủ token không còn quyền tải lên ở mảng Automation');
     if (!token.last_used_at || at - new Date(token.last_used_at) >= LAST_USED_STEP_MS) {
       await store.updateToken(token.id, { last_used_at: at.toISOString() });
     }

@@ -2,7 +2,7 @@ import express from 'express';
 import { GoogleTokenError } from './google.js';
 import { SessionError } from './session.js';
 import {
-  LEVELS, accessMap, canChangeRole, canManageMember, canSetLevel, isActive, isHubAdmin, levelFor, managedModules, memberState, rank
+  accessMap, canChangeRole, canManageMember, isActive, isHubAdmin, levelFor, memberState, rank, roleLevel
 } from './access.js';
 import { createDebugRouter } from './debug.js';
 
@@ -20,6 +20,7 @@ const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 const emailPattern = /^[^\s@,;]{1,64}@[^\s@,;]{1,190}\.[^\s@,;]{2,}$/;
 const MAX_EMAILS = 50;
 const MAX_REASON = 500;
+const LEVELS_GONE = 'App Hub không còn chia quyền theo từng domain. Hãy tải lại trang để dùng bản mới.';
 const isObject = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 
 const publicUser = user => user && {
@@ -30,9 +31,8 @@ const publicRequest = request => request && {
   id: request.id, email: request.email, name: request.name, picture: request.picture, modules: request.modules,
   reason: request.reason, status: request.status, reviewed_by: request.reviewed_by, reviewed_at: request.reviewed_at, created_at: request.created_at
 };
-/** Levels as stored, also for inactive members, so the matrix shows what they would get back. */
-const storedAccess = (user, rows, modules) => Object.fromEntries(modules.map(module => [module.id,
-  isHubAdmin(user) ? 'manage' : rows.find(row => row.user_id === user.id && row.module_id === module.id)?.level || 'none']));
+/** Levels from the role alone, also for inactive members: what they would get back. `state` says whether they have it now. */
+const accessByRole = (user, modules) => Object.fromEntries(modules.map(module => [module.id, roleLevel(user, module)]));
 
 function parseExpiry(value, now) {
   if (value === null) return null;
@@ -42,16 +42,12 @@ function parseExpiry(value, now) {
   return date.toISOString();
 }
 
-function parseAccess(value, modules) {
-  if (value === undefined) return {};
-  if (!isObject(value)) fail(400, 'access phải là object { moduleId: level }');
-  const access = {};
-  for (const [moduleId, level] of Object.entries(value)) {
-    if (!modules.some(module => module.id === moduleId)) fail(400, `Không có mảng ${moduleId}`);
-    if (!LEVELS.includes(level)) fail(400, `Quyền không hợp lệ: ${level}`);
-    if (level !== 'none') access[moduleId] = level;
-  }
-  return access;
+/**
+ * Older App Hub tabs still send per-module levels. They are ignored, because the role decides. The exception is
+ * 'none': answering success to that would look as if the person had been kept out.
+ */
+function refuseNone(access) {
+  if (isObject(access) && Object.values(access).includes('none')) fail(410, LEVELS_GONE);
 }
 
 function parseEmails(value) {
@@ -61,6 +57,13 @@ function parseEmails(value) {
   const invalid = emails.find(email => !emailPattern.test(email));
   if (invalid !== undefined) fail(400, `Email không hợp lệ: ${invalid || '(trống)'}`);
   return emails;
+}
+
+/** Level in one module by id. Owner and admins do not depend on hub_modules, so they skip that query. */
+export async function moduleLevel(store, user, moduleId, now) {
+  if (!isActive(user, now)) return 'none';
+  const module = isHubAdmin(user) ? null : (await store.listModules()).find(item => item.id === moduleId);
+  return levelFor(user, module, now);
 }
 
 export function createAuthMiddleware(getDeps) {
@@ -81,15 +84,15 @@ export function createAuthMiddleware(getDeps) {
     const user = await store.findUserByEmail(req.identity.email);
     if (!isActive(user, now())) fail(403, 'Bạn chưa có quyền truy cập App Hub');
     req.actor = user;
-    req.actorRows = await store.listAccess(user.id);
     next();
   });
 
   /** For other projects: `router.patch('/x', ...requireAccess('cornerstone', 'edit'), handler)`. */
-  const requireAccess = (moduleId, level) => [authenticate, loadActor, (req, _res, next) => {
-    const { now } = getDeps();
-    next(rank(levelFor(req.actor, req.actorRows, moduleId, now())) >= rank(level) ? undefined : new HttpError(403, 'Bạn không có quyền thực hiện thao tác này'));
-  }];
+  const requireAccess = (moduleId, level) => [authenticate, loadActor, wrap(async (req, _res, next) => {
+    const { store, now } = getDeps();
+    if (rank(await moduleLevel(store, req.actor, moduleId, now())) < rank(level)) fail(403, 'Bạn không có quyền thực hiện thao tác này');
+    next();
+  })];
 
   return { authenticate, loadActor, requireAccess };
 }
@@ -115,57 +118,30 @@ export function createHubRouter(getDeps) {
     const [user, modules, tools] = await Promise.all([store.findUserByEmail(identity.email), store.listModules(), store.listTools()]);
     const at = now();
     const state = memberState(user, at);
-    const rows = state === 'active' ? await store.listAccess(user.id) : [];
     const request = state === 'active' ? null : await store.latestRequest(identity.email);
-    return { identity, state, user: publicUser(user), access: accessMap(user, rows, modules, at), modules, tools, request: publicRequest(request) };
+    return { identity, state, user: publicUser(user), access: accessMap(user, modules, at), modules, tools, request: publicRequest(request) };
   }
 
   const audit = (actor, action, target, detail) => getDeps().store.audit({ actor, action, target, detail });
 
-  function requireMemberManager(req, modules) {
-    const managed = managedModules(req.actor, req.actorRows, modules, getDeps().now());
-    if (!isHubAdmin(req.actor) && managed.length === 0) fail(403, 'Bạn không có quyền quản lý thành viên');
-    return managed;
-  }
+  const hubAdminOnly = [authenticate, loadActor, (req, _res, next) => {
+    next(isHubAdmin(req.actor) ? undefined : new HttpError(403, 'Chỉ owner và admin thực hiện được thao tác này'));
+  }];
 
-  /** Hub admins review every request; a module manager only requests that ask for a module they manage. */
-  const canReview = (req, request, managed) => isHubAdmin(req.actor) || request.modules.some(id => managed.includes(id));
-
-  async function reviewable(req, managed) {
-    const request = await getDeps().store.getRequest(req.params.id);
-    if (!request || !canReview(req, request, managed)) fail(404, 'Không tìm thấy yêu cầu');
+  async function pendingRequest(id) {
+    const request = await getDeps().store.getRequest(id) || fail(404, 'Không tìm thấy yêu cầu');
     if (request.status !== 'pending') fail(409, 'Yêu cầu không còn chờ duyệt');
     return request;
   }
 
-  /** Checks every level first, then writes; a refused level writes nothing. */
-  function assertLevels(req, target, access, currentRows = []) {
-    const at = getDeps().now();
-    for (const [moduleId, level] of Object.entries(access)) {
-      const currentLevel = currentRows.find(row => row.module_id === moduleId)?.level || 'none';
-      if (!canSetLevel({ actor: req.actor, actorRows: req.actorRows, target, moduleId, currentLevel, level, now: at })) {
-        fail(403, `Bạn không được cấp quyền "${level}" ở mảng ${moduleId}`);
-      }
-    }
-  }
-
-  async function writeLevels(req, userId, access) {
-    const { store } = getDeps();
-    for (const [moduleId, level] of Object.entries(access)) {
-      await store.setAccess({ user_id: userId, module_id: moduleId, level, granted_by: req.actor.email });
-    }
-  }
-
-  async function addMembers(req, body, modules) {
+  async function addMembers(req, body) {
     const { store, now } = getDeps();
     const at = now();
     const emails = parseEmails(body.emails);
+    refuseNone(body.access);
     const hubRole = body.hub_role ?? 'member';
     if (hubRole !== 'member' && hubRole !== 'admin') fail(400, 'hub_role phải là admin hoặc member');
     if (hubRole === 'admin' && req.actor.hub_role !== 'owner') fail(403, 'Chỉ owner mới thêm được Admin');
-    const access = hubRole === 'admin' ? {} : parseAccess(body.access, modules);
-    if (!isHubAdmin(req.actor) && Object.keys(access).length === 0) fail(400, 'Hãy cấp ít nhất một mảng');
-    assertLevels(req, { hub_role: hubRole }, access);
     const expiresAt = body.expires_at === undefined ? null : parseExpiry(body.expires_at, at);
 
     const skipped = [];
@@ -175,8 +151,7 @@ export function createHubRouter(getDeps) {
       email, hub_role: hubRole, status: 'active', expires_at: expiresAt, created_by: req.actor.email
     }))) : [];
     for (const user of added) {
-      await writeLevels(req, user.id, access);
-      await audit(req.actor.email, 'member.add', user.email, { hub_role: hubRole, access, expires_at: expiresAt });
+      await audit(req.actor.email, 'member.add', user.email, { hub_role: hubRole, expires_at: expiresAt });
     }
     if (added.length) {
       await store.closePendingRequests(added.map(user => user.email), { status: 'approved', reviewed_by: req.actor.email, reviewed_at: at.toISOString() });
@@ -228,8 +203,10 @@ export function createHubRouter(getDeps) {
     const { store, now } = getDeps();
     const body = isObject(req.body) ? req.body : fail(400, 'Body phải là JSON object');
     const modules = await store.listModules();
-    const wanted = Array.isArray(body.modules) ? [...new Set(body.modules)] : [];
-    if (wanted.length === 0 || wanted.some(id => !modules.some(module => module.id === id))) fail(400, 'Hãy chọn ít nhất một mảng hợp lệ');
+    // Optional: people no longer pick modules, but App Hub tabs opened before that change still send them.
+    if (body.modules != null && !Array.isArray(body.modules)) fail(400, 'modules phải là mảng');
+    const wanted = [...new Set(body.modules ?? [])];
+    if (wanted.some(id => !modules.some(module => module.id === id))) fail(400, 'modules có domain không hợp lệ');
     if (body.reason != null && (typeof body.reason !== 'string' || body.reason.length > MAX_REASON)) fail(400, `Lý do tối đa ${MAX_REASON} ký tự`);
     const reason = body.reason?.trim() || null;
     const { email, name, picture } = req.identity;
@@ -252,30 +229,24 @@ export function createHubRouter(getDeps) {
     res.status(204).end();
   }));
 
-  // ---- Member management (owner, admins, module managers) --------------------------------
+  // ---- Member management (owner and admins) ------------------------------------------------
 
-  router.get('/members', authenticate, loadActor, wrap(async (req, res) => {
+  router.get('/members', ...hubAdminOnly, wrap(async (req, res) => {
     const { store, now } = getDeps();
-    const [users, rows, modules] = await Promise.all([store.listUsers(), store.listAccess(), store.listModules()]);
-    const managed = requireMemberManager(req, modules);
+    const [users, modules] = await Promise.all([store.listUsers(), store.listModules()]);
     const at = now();
-    // Module managers see only plain members who already have access to a module they manage.
-    const visible = isHubAdmin(req.actor) ? users : users.filter(user => user.hub_role === 'member'
-      && rows.some(row => row.user_id === user.id && managed.includes(row.module_id)));
     res.set('Cache-Control', 'no-store').json({
-      members: visible.map(user => ({ ...publicUser(user), state: memberState(user, at), access: storedAccess(user, rows, modules) })),
+      members: users.map(user => ({ ...publicUser(user), state: memberState(user, at), access: accessByRole(user, modules) })),
       modules,
-      permissions: { hub_role: req.actor.hub_role, managed }
+      permissions: { hub_role: req.actor.hub_role, managed: modules.map(module => module.id) }
     });
   }));
 
-  router.post('/members', authenticate, loadActor, wrap(async (req, res) => {
-    const modules = await getDeps().store.listModules();
-    requireMemberManager(req, modules);
-    res.status(201).json(await addMembers(req, isObject(req.body) ? req.body : {}, modules));
+  router.post('/members', ...hubAdminOnly, wrap(async (req, res) => {
+    res.status(201).json(await addMembers(req, isObject(req.body) ? req.body : {}));
   }));
 
-  router.patch('/members/:id', authenticate, loadActor, wrap(async (req, res) => {
+  router.patch('/members/:id', ...hubAdminOnly, wrap(async (req, res) => {
     const { store, now } = getDeps();
     if (!uuidPattern.test(req.params.id)) fail(400, 'id không hợp lệ');
     const body = isObject(req.body) ? req.body : fail(400, 'Body phải là JSON object');
@@ -301,27 +272,10 @@ export function createHubRouter(getDeps) {
     res.json({ member: publicUser(updated) });
   }));
 
-  router.put('/members/:id/access/:moduleId', authenticate, loadActor, wrap(async (req, res) => {
-    const { store, now } = getDeps();
-    if (!uuidPattern.test(req.params.id)) fail(400, 'id không hợp lệ');
-    const modules = await store.listModules();
-    const { moduleId } = req.params;
-    if (!modules.some(module => module.id === moduleId)) fail(404, 'Không có mảng này');
-    const level = req.body?.level;
-    if (!LEVELS.includes(level)) fail(400, `level phải là một trong ${LEVELS.join(', ')}`);
-    const target = await store.getUser(req.params.id) || fail(404, 'Không tìm thấy thành viên');
-    const rows = await store.listAccess(target.id);
-    const currentLevel = rows.find(row => row.module_id === moduleId)?.level || 'none';
-    if (!canSetLevel({ actor: req.actor, actorRows: req.actorRows, target, moduleId, currentLevel, level, now: now() })) {
-      fail(403, 'Bạn không được đổi quyền này');
-    }
-    if (level === 'none') await store.removeAccess(target.id, moduleId);
-    else await store.setAccess({ user_id: target.id, module_id: moduleId, level, granted_by: req.actor.email });
-    await audit(req.actor.email, 'access.set', target.email, { module: moduleId, from: currentLevel, to: level });
-    res.json({ level });
-  }));
+  // Levels per module are gone. The path stays so that an App Hub tab opened before the change says why nothing was saved.
+  router.put('/members/:id/access/:moduleId', ...hubAdminOnly, () => fail(410, LEVELS_GONE));
 
-  router.delete('/members/:id', authenticate, loadActor, wrap(async (req, res) => {
+  router.delete('/members/:id', ...hubAdminOnly, wrap(async (req, res) => {
     const { store, now } = getDeps();
     if (!uuidPattern.test(req.params.id)) fail(400, 'id không hợp lệ');
     const target = await store.getUser(req.params.id) || fail(404, 'Không tìm thấy thành viên');
@@ -331,55 +285,44 @@ export function createHubRouter(getDeps) {
     res.status(204).end();
   }));
 
-  router.get('/access-requests', authenticate, loadActor, wrap(async (req, res) => {
-    const { store } = getDeps();
-    const managed = requireMemberManager(req, await store.listModules());
-    const requests = (await store.listRequests('pending')).filter(request => canReview(req, request, managed));
+  router.get('/access-requests', ...hubAdminOnly, wrap(async (req, res) => {
+    const requests = await getDeps().store.listRequests('pending');
     res.set('Cache-Control', 'no-store').json({ requests: requests.map(publicRequest) });
   }));
 
-  router.post('/access-requests/:id/approve', authenticate, loadActor, wrap(async (req, res) => {
+  router.post('/access-requests/:id/approve', ...hubAdminOnly, wrap(async (req, res) => {
     const { store, now } = getDeps();
     if (!uuidPattern.test(req.params.id)) fail(400, 'id không hợp lệ');
-    const modules = await store.listModules();
-    const managed = requireMemberManager(req, modules);
-    const request = await reviewable(req, managed);
+    const request = await pendingRequest(req.params.id);
     const body = isObject(req.body) ? req.body : {};
-    if (!isHubAdmin(req.actor)) {
-      // Managers grant only modules that were asked for and that they manage.
-      const outside = Object.keys(parseAccess(body.access, modules)).find(id => !request.modules.includes(id) || !managed.includes(id));
-      if (outside) fail(403, `Bạn không được cấp quyền ở mảng ${outside} cho yêu cầu này`);
-    }
+    refuseNone(body.access);
     const at = now();
     const existing = await store.findUserByEmail(request.email);
     if (!existing) {
-      const result = await addMembers(req, { ...body, emails: [request.email] }, modules);
+      const result = await addMembers(req, { emails: [request.email], expires_at: body.expires_at });
       return res.json({ member: result.added[0] });
     }
-    // Expired or disabled member asking again: reactivate and apply the levels.
     if (!canManageMember({ actor: req.actor, target: existing, now: at })) fail(403, 'Bạn không được sửa thành viên này');
-    const access = parseAccess(body.access, modules);
-    assertLevels(req, existing, access, await store.listAccess(existing.id));
     const expiresAt = body.expires_at === undefined ? null : parseExpiry(body.expires_at, at);
-    const member = await store.updateUser(existing.id, { status: 'active', expires_at: expiresAt });
-    await writeLevels(req, existing.id, access);
+    // Expired or disabled people come back as members, former admins too: making someone admin is the owner's separate step.
+    // Someone who was already reactivated in the members list keeps their role.
+    const hubRole = isActive(existing, at) ? existing.hub_role : 'member';
+    const member = await store.updateUser(existing.id, { status: 'active', hub_role: hubRole, expires_at: expiresAt });
     await store.updateRequest(request.id, { status: 'approved', reviewed_by: req.actor.email, reviewed_at: at.toISOString() });
-    await audit(req.actor.email, 'member.reactivate', existing.email, { access, expires_at: expiresAt });
+    await audit(req.actor.email, 'member.reactivate', existing.email, { from_role: existing.hub_role, hub_role: hubRole, expires_at: expiresAt });
     res.json({ member: publicUser(member) });
   }));
 
-  router.post('/access-requests/:id/reject', authenticate, loadActor, wrap(async (req, res) => {
+  router.post('/access-requests/:id/reject', ...hubAdminOnly, wrap(async (req, res) => {
     const { store, now } = getDeps();
     if (!uuidPattern.test(req.params.id)) fail(400, 'id không hợp lệ');
-    const managed = requireMemberManager(req, await store.listModules());
-    const request = await reviewable(req, managed);
+    const request = await pendingRequest(req.params.id);
     await store.updateRequest(request.id, { status: 'rejected', reviewed_by: req.actor.email, reviewed_at: now().toISOString() });
     await audit(req.actor.email, 'request.reject', request.email, null);
     res.status(204).end();
   }));
 
-  router.get('/audit', authenticate, loadActor, wrap(async (req, res) => {
-    if (!isHubAdmin(req.actor)) fail(403, 'Chỉ owner và admin xem được nhật ký');
+  router.get('/audit', ...hubAdminOnly, wrap(async (req, res) => {
     const limit = req.query.limit === undefined ? 50 : Number(req.query.limit);
     if (!Number.isInteger(limit) || limit < 1 || limit > 200) fail(400, 'limit phải từ 1 đến 200');
     res.set('Cache-Control', 'no-store').json({ entries: await getDeps().store.listAudit(limit) });

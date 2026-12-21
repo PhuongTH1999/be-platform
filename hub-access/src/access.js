@@ -1,10 +1,13 @@
 // Pure permission rules for App Hub. No I/O, so every rule is unit-testable.
 //
-// Hub roles: owner (one person) > admin > member.
-// Module levels: none < view < edit < manage. Owner and admins have 'manage' in every module.
+// One role per person: owner (one person) > admin > member.
+// Each role has one level per module: owner and admins 'manage' everywhere, active members 'edit' in
+// open (live, beta) modules and 'none' in planned ones. Everyone else has 'none'.
+// Rows in hub_module_access are kept in the database but no longer decide anything.
 
 export const HUB_ROLES = ['owner', 'admin', 'member'];
 export const LEVELS = ['none', 'view', 'edit', 'manage'];
+export const OPEN_STATUSES = ['live', 'beta'];
 export const rank = level => LEVELS.indexOf(level);
 
 export const isExpired = (user, now) => !!user?.expires_at && new Date(user.expires_at) <= now;
@@ -18,33 +21,16 @@ export function memberState(user, now) {
   return isExpired(user, now) ? 'expired' : 'active';
 }
 
-export function levelFor(user, rows, moduleId, now) {
-  if (!isActive(user, now)) return 'none';
+/** What a role gives in a module, whether or not the account is active. `module` is { id, status }. */
+export function roleLevel(user, module) {
   if (isHubAdmin(user)) return 'manage';
-  return rows.find(row => row.user_id === user.id && row.module_id === moduleId)?.level || 'none';
+  return user?.hub_role === 'member' && OPEN_STATUSES.includes(module?.status) ? 'edit' : 'none';
 }
 
-export function accessMap(user, rows, modules, now) {
-  return Object.fromEntries(modules.map(module => [module.id, levelFor(user, rows, module.id, now)]));
-}
+export const levelFor = (user, module, now) => (isActive(user, now) ? roleLevel(user, module) : 'none');
 
-/** Modules this actor may hand out levels in (hub admins: all). */
-export function managedModules(actor, rows, modules, now) {
-  return modules.filter(module => levelFor(actor, rows, module.id, now) === 'manage').map(module => module.id);
-}
-
-/**
- * May `actor` set `target`'s level in `moduleId` from `currentLevel` to `level`?
- * `target` may be a not-yet-created member ({ hub_role: 'member' }).
- * Module managers may give view/edit in their own module to plain members, but may not
- * create or demote other managers, and may not change themselves.
- */
-export function canSetLevel({ actor, actorRows, target, moduleId, currentLevel = 'none', level, now }) {
-  if (!isActive(actor, now) || !LEVELS.includes(level)) return false;
-  if (target.hub_role !== 'member') return false; // owner/admin already have manage everywhere
-  if (isHubAdmin(actor)) return true;
-  if (target.id && target.id === actor.id) return false;
-  return levelFor(actor, actorRows, moduleId, now) === 'manage' && level !== 'manage' && currentLevel !== 'manage';
+export function accessMap(user, modules, now) {
+  return Object.fromEntries(modules.map(module => [module.id, levelFor(user, module, now)]));
 }
 
 /** Only the owner changes hub roles, never their own, and the owner role cannot be given away here. */

@@ -18,15 +18,18 @@ Dữ liệu đến từ CLI `momo-perf` (native-widget) hoặc từ file JSONL t
 
 ## API cho Hub (đăng nhập Hub)
 
-| Method | Path | Quyền ở mảng `automation` |
+Mọi thành viên đang hoạt động gọi được khi mảng `automation` ở trạng thái `live` hoặc `beta`; owner và admin luôn gọi được.
+Riêng xoá lần chạy của người khác chỉ dành cho owner và admin.
+
+| Method | Path | Ghi chú |
 |---|---|---|
-| GET | `/runs?pkg=&plat=&case=&limit=50&before=<iso>&stats=1` | `view`. Mới nhất trước, `limit` tối đa 200. Có `next` thì gọi tiếp với `before=<next>` |
-| GET | `/runs/:id?events=1` | `view`. Tối đa 20.000 sự kiện hoặc khoảng 4,5 MB, tuỳ mức nào đến trước |
-| POST | `/runs/import` `{ jsonl, meta? }` | `edit`. Cả body tối đa 5 MB, 50.000 dòng. Thiếu `meta` thì đọc từ dòng `"meta":true` trong file |
-| DELETE | `/runs/:id` | `edit` với lần chạy của mình, `manage` với mọi lần chạy |
-| GET | `/cli` | `view`. Gói `momo-perf` để cài: `{ name, version, size, sha256, data }`, `data` là base64. Chưa có file thì 503 |
-| GET / POST `{ name }` | `/tokens` | `edit`. Chỉ token của mình. Tối đa 5 token còn hạn (quá thì 409), hạn 90 ngày |
-| DELETE | `/tokens/:id` | `edit`. Thu hồi token của mình |
+| GET | `/runs?pkg=&plat=&case=&limit=50&before=<iso>&stats=1` | Mới nhất trước, `limit` tối đa 200. Có `next` thì gọi tiếp với `before=<next>` |
+| GET | `/runs/:id?events=1` | Tối đa 20.000 sự kiện hoặc khoảng 4,5 MB, tuỳ mức nào đến trước |
+| POST | `/runs/import` `{ jsonl, meta? }` | Cả body tối đa 5 MB, 50.000 dòng. Thiếu `meta` thì đọc từ dòng `"meta":true` trong file |
+| DELETE | `/runs/:id` | Lần chạy của mình; owner và admin: mọi lần chạy |
+| GET | `/cli` | Gói `momo-perf` để cài: `{ name, version, size, sha256, data }`, `data` là base64. Chưa có file thì 503 |
+| GET / POST `{ name }` | `/tokens` | Chỉ token của mình. Tối đa 5 token còn hạn (quá thì 409), hạn 90 ngày |
+| DELETE | `/tokens/:id` | Thu hồi token của mình |
 
 Token đầy đủ chỉ có trong response của `POST /tokens`. Database chỉ giữ SHA-256 và 4 ký tự cuối.
 
@@ -43,7 +46,7 @@ nhớ tăng version khi đóng gói. File nên dưới 4 MB vì response của L
 | POST | `/ingest/runs` `{ meta, lines?, done? }` | 201 `{ id, url }` |
 | POST | `/ingest/runs/:id/lines` `{ lines, done? }` | 200 `{ accepted, dropped }` |
 
-- 401: token thiếu, sai, hết hạn hoặc đã thu hồi. 403: chủ token không còn quyền `edit` hoặc bị khoá.
+- 401: token thiếu, sai, hết hạn hoặc đã thu hồi. 403: chủ token bị khoá, hết hạn, đã bị gỡ, hoặc mảng đang đóng với thành viên.
 - Mỗi lần gửi tối đa 2.000 dòng (413). Dòng sai định dạng, quá 8 KB hoặc vượt 50.000 dòng của lần chạy bị bỏ và đếm vào `dropped`.
 - Chỉ token đã tạo lần chạy mới gửi thêm được (404). Lần chạy đã `done` trả 409.
 - Gửi tuần tự từng lô. Gửi lại đúng lô vừa rồi (do mất response) nhận lại kết quả cũ, không lưu trùng.
