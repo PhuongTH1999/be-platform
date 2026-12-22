@@ -29,8 +29,11 @@ export const automationStore = {
 
   createRun: row => run(getDB().from('automation_runs').insert(row).select(runFields).single()),
   getRun: id => run(getDB().from('automation_runs').select(`${runFields}, stats`).eq('id', id).maybeSingle()),
-  listRuns({ pkg, plat, caseId, before, limit, withStats }) {
+  findRunByContentHash: (userId, hash) => run(getDB().from('automation_runs').select('id')
+    .eq('user_id', userId).eq('content_hash', hash).limit(1).maybeSingle()),
+  listRuns({ pkg, plat, caseId, userId, before, limit, withStats }) {
     let query = getDB().from('automation_runs').select(withStats ? `${runFields}, stats` : runFields);
+    if (userId) query = query.eq('user_id', userId);
     if (pkg) query = query.contains('pkgs', arrayOf(pkg));
     if (caseId) query = query.contains('cases', arrayOf(caseId));
     if (plat) query = query.eq('plat', plat);

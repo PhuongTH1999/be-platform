@@ -7,6 +7,8 @@ Dữ liệu đến từ CLI `momo-perf` (native-widget) hoặc từ file JSONL t
 
 1. Chạy `migrations/001_automation.sql` trong Supabase SQL editor, sau `hub-access/migrations/001_create_hub_access.sql`
    (chạy thử trên môi trường test trước). Chưa chạy thì `/api/automation` trả 503, các project khác vẫn chạy.
+   Sau đó chạy `migrations/002_run_content_hash.sql` (chặn gửi trùng file). Phải chạy **trước** khi deploy code có nó,
+   nếu không `POST /runs/import` trả 503.
 2. Biến môi trường (root `.env` và cấu hình Lambda), không bắt buộc:
 
    ```dotenv
@@ -23,9 +25,9 @@ Riêng xoá lần chạy của người khác chỉ dành cho owner và admin.
 
 | Method | Path | Ghi chú |
 |---|---|---|
-| GET | `/runs?pkg=&plat=&case=&limit=50&before=<iso>&stats=1` | Mới nhất trước, `limit` tối đa 200. Có `next` thì gọi tiếp với `before=<next>` |
+| GET | `/runs?pkg=&plat=&case=&mine=1&limit=50&before=<iso>&stats=1` | Mới nhất trước, `limit` tối đa 200. Có `next` thì gọi tiếp với `before=<next>` và cùng bộ lọc. `mine=1`: chỉ lần chạy của người đang đăng nhập (tải file hoặc gửi bằng token của họ) |
 | GET | `/runs/:id?events=1` | Tối đa 20.000 sự kiện hoặc khoảng 4,5 MB, tuỳ mức nào đến trước |
-| POST | `/runs/import` `{ jsonl, meta? }` | Cả body tối đa 5 MB, 50.000 dòng. Thiếu `meta` thì đọc từ dòng `"meta":true` trong file |
+| POST | `/runs/import` `{ jsonl, meta? }` | Cả body tối đa 5 MB, 50.000 dòng. Thiếu `meta` thì đọc từ dòng `"meta":true` trong file. Trả 201 `{ id }`, run đã `done` và có `stats`. Cùng người gửi lại đúng các dòng JSON đó: 409 `{ error, code: "duplicate", id }` với `id` của lần chạy đã có |
 | DELETE | `/runs/:id` | Lần chạy của mình; owner và admin: mọi lần chạy |
 | GET | `/cli` | Gói `momo-perf` để cài: `{ name, version, size, sha256, data }`, `data` là base64. Chưa có file thì 503 |
 | GET / POST `{ name }` | `/tokens` | Chỉ token của mình. Tối đa 5 token còn hạn (quá thì 409), hạn 90 ngày |

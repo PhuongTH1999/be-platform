@@ -77,7 +77,7 @@ function capBytes(events) {
 }
 
 export function automationErrorHandler(error, req, res, next) {
-  if (['42P01', 'PGRST205'].includes(error?.code)) return res.status(503).json({ error: 'Chưa chạy migration automation' });
+  if (['42P01', 'PGRST205', '42703', 'PGRST204'].includes(error?.code)) return res.status(503).json({ error: 'Chưa chạy migration automation' });
   return hubErrorHandler(error, req, res, next);
 }
 
@@ -109,10 +109,10 @@ export function createAutomationRouter(getDeps, { requireAccess }) {
     return store.updateRun(run.id, run.line_count, patch);
   }
 
-  async function createRun({ user, tokenId = null, source, meta, parsed, done, at }) {
+  async function createRun({ user, tokenId = null, source, meta, parsed, done, at, contentHash = null }) {
     const { store } = getDeps();
     const run = await store.createRun({
-      ...metaColumns(meta), source, status: 'running', user_id: user.id, token_id: tokenId,
+      ...metaColumns(meta), source, status: 'running', user_id: user.id, token_id: tokenId, ...(contentHash ? { content_hash: contentHash } : {}),
       created_by_email: user.email, created_by_name: user.name ?? null, last_line_at: at.toISOString(), created_at: at.toISOString()
     });
     try {
@@ -137,7 +137,7 @@ export function createAutomationRouter(getDeps, { requireAccess }) {
     if (before && Number.isNaN(before.getTime())) fail(400, 'before phải là ngày ISO');
     const withStats = query.stats === '1';
     const rows = await store.listRuns({
-      pkg: text(query.pkg, 100), caseId: text(query.case, 200), plat: query.plat || null,
+      pkg: text(query.pkg, 100), caseId: text(query.case, 200), plat: query.plat || null, userId: query.mine === '1' ? req.actor.id : null,
       before: before?.toISOString() ?? null, limit: limit + 1, withStats
     });
     const at = now();
@@ -178,10 +178,21 @@ export function createAutomationRouter(getDeps, { requireAccess }) {
     const parsed = parseLines(lines, 0, MAX_RUN_LINES + 1);
     if (!parsed.accepted) fail(400, 'File không có dòng begin, end, mark hoặc run hợp lệ');
     if (parsed.accepted > MAX_RUN_LINES) fail(413, `Tối đa ${MAX_RUN_LINES} dòng mỗi lần chạy`);
-    const id = await createRun({
-      user: req.actor, source: 'upload', meta: { ...metaFromLines(lines), ...body.meta }, parsed, done: true, at: getDeps().now()
-    });
-    res.status(201).json({ id });
+    const { store, now } = getDeps();
+    const contentHash = createHash('sha256').update(lines.join('\n')).digest('hex');
+    const duplicate = async () => {
+      const existing = await store.findRunByContentHash(req.actor.id, contentHash);
+      return existing && res.status(409).json({ error: 'Lần đo này đã có trên App Hub', code: 'duplicate', id: existing.id });
+    };
+    if (await duplicate()) return;
+    try {
+      const id = await createRun({
+        user: req.actor, source: 'upload', meta: { ...metaFromLines(lines), ...body.meta }, parsed, done: true, at: now(), contentHash
+      });
+      res.status(201).json({ id });
+    } catch (error) {
+      if (error?.code !== '23505' || !await duplicate()) throw error;
+    }
   }));
 
   router.delete('/runs/:id', ...canEdit, wrap(async (req, res) => {

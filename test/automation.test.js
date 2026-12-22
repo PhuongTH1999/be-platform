@@ -51,12 +51,19 @@ function memoryStores() {
       async listActiveTokens(userId, nowIso) { return [...tokens.values()].filter(item => item.user_id === userId && !item.revoked_at && item.expires_at > nowIso).map(({ id }) => ({ id })); },
       async updateToken(id, patch) { Object.assign(tokens.get(id), patch); },
       async createRun(row) {
+        if (row.content_hash && [...runs.values()].some(item => item.user_id === row.user_id && item.content_hash === row.content_hash)) {
+          throw { code: '23505', message: 'duplicate key value violates unique constraint "automation_runs_user_content_hash"' };
+        }
         const run = { id: randomUUID(), pkgs: [], iter_ok: 0, iter_total: 0, line_count: 0, last_batch: null, last_iter_at: null, stats: null, finished_at: null, ...clone(row) };
         runs.set(run.id, run); return clone(run);
       },
       async getRun(id) { return clone(runs.get(id) || null); },
-      async listRuns({ pkg, plat, caseId, before, limit, withStats }) {
-        return [...runs.values()].filter(run => (!pkg || run.pkgs.includes(pkg)) && (!plat || run.plat === plat)
+      async findRunByContentHash(userId, hash) {
+        const run = [...runs.values()].find(item => item.user_id === userId && item.content_hash === hash);
+        return run ? { id: run.id } : null;
+      },
+      async listRuns({ pkg, plat, caseId, userId, before, limit, withStats }) {
+        return [...runs.values()].filter(run => (!userId || run.user_id === userId) && (!pkg || run.pkgs.includes(pkg)) && (!plat || run.plat === plat)
           && (!caseId || run.cases.includes(caseId)) && (!before || run.created_at < before))
           .sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, limit)
           .map(({ stats, ...run }) => clone(withStats ? { ...run, stats } : run));
@@ -380,6 +387,85 @@ test('runs list: filters, paging and ?stats=1', () => withHub({}, async hub => {
   for (const bad of ['?limit=0', '?limit=x', '?plat=web', '?before=x']) assert.equal((await hub.call(`/runs${bad}`, { token: session })).status, 400);
 }));
 
+test('runs list: ?mine=1 keeps own session imports and token uploads, with filters and paging', () => withHub({}, async hub => {
+  const me = hub.member('me@example.com');
+  const other = hub.member('other@example.com');
+  const { token } = await hub.cliToken(me.session);
+  const mine = [];
+  const add = async (who, pkg) => {
+    const { body } = await hub.post('/runs/import', who.session, { jsonl: event('end', 1, { pkg, ms: hub.runs.size + 1 }) });
+    hub.tick(1000);
+    return body.id;
+  };
+  mine.push(await add(me, 'promotion-hub'));
+  await add(other, 'promotion-hub');
+  mine.push(await add(me, 'native-widget'));
+  mine.push((await hub.post('/ingest/runs', token, { meta: META })).body.id);
+  hub.tick(1000);
+  await add(other, 'native-widget');
+
+  const list = async (query, who = me) => (await hub.call(`/runs${query}`, { token: who.session })).body;
+  assert.equal((await list('')).runs.length, 5);
+  assert.deepEqual((await list('?mine=1')).runs.map(run => run.id), mine.toReversed());
+  assert.ok((await list('?mine=1')).runs.every(run => run.createdBy.email === 'me@example.com'));
+  assert.equal((await list('?mine=0')).runs.length, 5);
+  assert.equal((await list('?mine=yes')).runs.length, 5);
+  assert.deepEqual((await list('?mine=1&pkg=promotion-hub')).runs.map(run => run.id), [mine[0]]);
+  assert.equal((await list('?mine=1', other)).runs.length, 2);
+
+  const first = await list('?mine=1&limit=2&stats=1');
+  assert.deepEqual(first.runs.map(run => run.id), [mine[2], mine[1]]);
+  assert.equal(first.runs[1].stats[0].n, 1);
+  const second = await list(`?mine=1&limit=2&before=${encodeURIComponent(first.next)}`);
+  assert.deepEqual(second.runs.map(run => run.id), [mine[0]]);
+  assert.equal(second.next, undefined);
+}));
+
+test('import: the stats for the done card are there as soon as the import answers', () => withHub({}, async hub => {
+  const { session } = hub.member('editor@example.com');
+  const { body } = await hub.post('/runs/import', session, { jsonl: SAMPLE });
+  const detail = (await hub.call(`/runs/${body.id}`, { token: session })).body;
+  assert.equal(detail.run.status, 'done');
+  assert.ok(detail.run.iterTotal > 0);
+  assert.equal(detail.run.iterOk, detail.iterations.filter(row => row.ok).length);
+  const open = detail.stats.find(row => row.name === 'PromotionHub:Home:Open');
+  assert.deepEqual([open.p50, open.p90], [221.4, 233.5]);
+  const listed = (await hub.call('/runs?mine=1&limit=1&stats=1', { token: session })).body.runs[0];
+  assert.deepEqual([listed.id, listed.iterOk, listed.iterTotal], [body.id, detail.run.iterOk, detail.run.iterTotal]);
+  assert.deepEqual(listed.stats, detail.stats);
+}));
+
+test('import: the same file twice from one user answers 409 with the first run id', () => withHub({}, async hub => {
+  const me = hub.member('me@example.com');
+  const other = hub.member('other@example.com');
+  const first = await hub.post('/runs/import', me.session, { jsonl: SAMPLE });
+  assert.equal(first.status, 201);
+
+  const again = await hub.post('/runs/import', me.session, { jsonl: SAMPLE.replaceAll('\n', '\r\n') + '\n\n', meta: { label: 'retry' } });
+  assert.equal(again.status, 409);
+  assert.deepEqual(again.body, { error: 'Lần đo này đã có trên App Hub', code: 'duplicate', id: first.body.id });
+  assert.equal(hub.runs.size, 1);
+
+  assert.equal((await hub.post('/runs/import', other.session, { jsonl: SAMPLE })).status, 201);
+  assert.equal((await hub.post('/runs/import', me.session, { jsonl: `${SAMPLE}\n${event('end', 999, { ms: 5 })}` })).status, 201);
+
+  assert.equal((await hub.call(`/runs/${first.body.id}`, { method: 'DELETE', token: me.session })).status, 204);
+  const afterDelete = await hub.post('/runs/import', me.session, { jsonl: SAMPLE });
+  assert.equal(afterDelete.status, 201);
+
+  const { token } = await hub.cliToken(me.session);
+  const lines = [event('end', 1, { ms: 3 })];
+  assert.equal((await hub.post('/ingest/runs', token, { meta: META, lines, done: true })).status, 201);
+  assert.equal((await hub.post('/ingest/runs', token, { meta: META, lines, done: true })).status, 201);
+  assert.equal((await hub.post('/runs/import', me.session, { jsonl: lines.join('\n') })).status, 201);
+
+  const lookup = hub.store.findRunByContentHash;
+  let calls = 0;
+  hub.store.findRunByContentHash = async (...args) => (calls++ === 0 ? null : lookup(...args));
+  const raced = await hub.post('/runs/import', me.session, { jsonl: SAMPLE });
+  assert.deepEqual([raced.status, raced.body.code, raced.body.id], [409, 'duplicate', afterDelete.body.id]);
+}));
+
 test('roles: a member deletes only own runs, owner and admins any run; blocked accounts and planned modules get 403', () => withHub({}, async hub => {
   const author = hub.member('author@example.com');
   const other = hub.member('other@example.com');
@@ -427,6 +513,9 @@ test('a missing migration answers 503', () => withHub({}, async hub => {
   const { session } = hub.member('viewer@example.com');
   hub.store.listRuns = async () => { throw { code: 'PGRST205', message: 'no table' }; };
   assert.equal((await hub.call('/runs', { token: session })).status, 503);
+  hub.store.findRunByContentHash = async () => { throw { code: '42703', message: 'column automation_runs.content_hash does not exist' }; };
+  const imported = await hub.post('/runs/import', session, { jsonl: event('end', 1, { ms: 1 }) });
+  assert.deepEqual([imported.status, imported.body.error], [503, 'Chưa chạy migration automation']);
 }));
 
 // ---- momo-perf package -----------------------------------------------------------------------
